@@ -187,6 +187,15 @@ private struct LibraryView: View {
                     }
                 }
         }
+        .onOpenURL { url in
+            guard url.isFileURL else { return }
+            do {
+                let id = try library.importPDF(from: url)
+                path = [id]
+            } catch {
+                library.error = "Не удалось импортировать PDF: \(error.localizedDescription)"
+            }
+        }
         .alert("Хранилище", isPresented: Binding(
             get: { library.error != nil },
             set: { if !$0 { library.error = nil } }
@@ -195,6 +204,19 @@ private struct LibraryView: View {
         } message: {
             Text(library.error ?? "")
         }
+    }
+}
+
+private extension Library {
+    func importPDF(from url: URL, folderID: UUID? = nil) throws -> UUID {
+        let access = url.startAccessingSecurityScopedResource()
+        defer { if access { url.stopAccessingSecurityScopedResource() } }
+        let data = try Data(contentsOf: url)
+        guard let document = PDFDocument(data: data), !document.isLocked, document.pageCount > 0 else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        return try importPDF(title: url.deletingPathExtension().lastPathComponent,
+                             data: data, count: document.pageCount, folderID: folderID)
     }
 }
 
@@ -349,14 +371,7 @@ private struct Shelf: View {
                 var failures: [String] = []
                 for url in try result.get() {
                     do {
-                        let access = url.startAccessingSecurityScopedResource()
-                        defer { if access { url.stopAccessingSecurityScopedResource() } }
-                        let data = try Data(contentsOf: url, options: .mappedIfSafe)
-                        guard let document = PDFDocument(data: data), !document.isLocked, document.pageCount > 0 else {
-                            throw CocoaError(.fileReadCorruptFile)
-                        }
-                        imported.append(try library.importPDF(title: url.deletingPathExtension().lastPathComponent,
-                                                              data: data, count: document.pageCount, folderID: folder?.id))
+                        imported.append(try library.importPDF(from: url, folderID: folder?.id))
                     } catch { failures.append(url.lastPathComponent) }
                 }
                 if !failures.isEmpty {
@@ -710,7 +725,12 @@ private struct ExportSheet: View {
     let name: String
     let pageName: String
     let board: Bool
+    let pages: [UUID]
+    let currentPage: UUID?
+    let dark: Bool
+    let preview: (UUID) -> FirstPageCover
     let render: (ExportFormat) throws -> Data
+    let renderPages: ([UUID]) throws -> Data
     let notion: () -> Void
     @State private var file: ExportFile?
     @State private var fileName = ""
@@ -720,6 +740,27 @@ private struct ExportSheet: View {
         NavigationStack {
             List {
                 Section {
+                    if !board {
+                        Button("Текущий лист в PDF", systemImage: "doc") {
+                            if let currentPage { savePDFPages([currentPage], filename: pageName) }
+                        }
+                        .disabled(currentPage == nil)
+                        NavigationLink {
+                            ExportPagePicker(pages: pages, dark: dark, preview: preview) { ids in
+                                savePDFPages(ids, filename: "\(name) — выбранные листы")
+                            }
+                            .alert("Не удалось сохранить PDF", isPresented: Binding(
+                                get: { error != nil },
+                                set: { if !$0 { error = nil } }
+                            )) {
+                                Button("OK") { error = nil }
+                            } message: {
+                                Text(error ?? "")
+                            }
+                        } label: {
+                            Label("Выбрать листы для PDF", systemImage: "square.grid.2x2")
+                        }
+                    }
                     ForEach(ExportFormat.allCases.filter { $0 != .notion }) { format in
                         Button { save(format) } label: {
                             Label {
@@ -762,6 +803,17 @@ private struct ExportSheet: View {
         }
     }
 
+    private func savePDFPages(_ ids: [UUID], filename: String) {
+        error = nil
+        do {
+            let data = try renderPages(ids)
+            fileName = filename
+            file = ExportFile(data: data, type: .pdf)
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
     private func save(_ format: ExportFormat) {
         error = nil
         do {
@@ -771,6 +823,107 @@ private struct ExportSheet: View {
         } catch {
             self.error = error.localizedDescription
         }
+    }
+}
+
+private struct ExportPagePicker: View {
+    let pages: [UUID]
+    let dark: Bool
+    let preview: (UUID) -> FirstPageCover
+    let save: ([UUID]) -> Void
+    @State private var selection: Set<UUID> = []
+
+    var body: some View {
+        ScrollView {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 122, maximum: 180), spacing: 16)], spacing: 18) {
+                ForEach(Array(pages.enumerated()), id: \.element) { index, page in
+                    tile(page, number: index + 1)
+                }
+            }
+            .padding(20)
+        }
+        .background(PolyaColors.desk)
+        .navigationTitle("Листы для PDF")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button(selection.count == pages.count ? "Снять выбор" : "Выбрать все") {
+                    selection = selection.count == pages.count ? [] : Set(pages)
+                }
+                .disabled(pages.isEmpty)
+            }
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 16) {
+                    counter
+                    Spacer(minLength: 16)
+                    saveButton
+                }
+                VStack(spacing: 8) {
+                    counter
+                    saveButton
+                }
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 12)
+            .frame(maxWidth: .infinity)
+            .background(.bar)
+        }
+    }
+
+    private var counter: some View {
+        Text("Выбрано: \(selection.count) из \(pages.count)")
+            .font(.subheadline.monospacedDigit())
+            .foregroundStyle(.secondary)
+    }
+
+    private var saveButton: some View {
+        Button {
+            save(pages.filter { selection.contains($0) })
+        } label: {
+            Label("Сохранить PDF", systemImage: "square.and.arrow.down")
+                .font(.subheadline.weight(.semibold))
+                .padding(.horizontal, 10)
+                .frame(minHeight: 36)
+        }
+        .buttonStyle(.borderedProminent)
+        .disabled(selection.isEmpty)
+    }
+
+    private func tile(_ page: UUID, number: Int) -> some View {
+        let selected = selection.contains(page)
+        return Button {
+            if selected { selection.remove(page) } else { selection.insert(page) }
+        } label: {
+            VStack(spacing: 8) {
+                preview(page)
+                    .frame(height: 160)
+                    .frame(maxWidth: .infinity)
+                    .background(selected ? PolyaColors.accent.opacity(dark ? 0.25 : 0.12) : PolyaColors.panel,
+                                in: .rect(cornerRadius: 14))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 14)
+                            .strokeBorder(selected ? PolyaColors.accent : Color.primary.opacity(0.08),
+                                          lineWidth: selected ? 2 : 1)
+                    }
+                    .overlay(alignment: .topTrailing) {
+                        Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                            .font(.system(size: 23, weight: .semibold))
+                            .foregroundStyle(selected ? PolyaColors.accent : Color.secondary,
+                                             selected ? Color.white : PolyaColors.panel)
+                            .background(PolyaColors.panel, in: Circle())
+                            .padding(8)
+                            .accessibilityHidden(true)
+                    }
+                Text("Лист \(number)")
+                    .font(.subheadline.weight(selected ? .semibold : .regular))
+                    .foregroundStyle(selected ? PolyaColors.accent : Color.primary)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }
 
@@ -789,6 +942,7 @@ private struct NotebookView: View {
     @State private var pullingForPage = false
     @State private var pagePull: CGFloat = 0
     @State private var pageBrowser = false
+    @State private var showsPageStrip = false
     @State private var bookmarksOnly = false
     @State private var textPage: UUID?
     @State private var textDraft = ""
@@ -803,6 +957,8 @@ private struct NotebookView: View {
     @State private var previousTool = WritingTool.pen
     @State private var lastInkTool = WritingTool.pen
     @State private var paletteOpen = false
+    @State private var pencilPalette: UnitPoint?
+    @State private var squeezeAnchor: UnitPoint?
     @State private var paletteTool: WritingTool?
     @State private var toolsOpen = false
     @State private var ruler = false
@@ -852,9 +1008,7 @@ private struct NotebookView: View {
         if #available(iOS 17.5, *) {
             editorScreen
                 .onPencilDoubleTap { _ in pencilAction(UIPencilInteraction.preferredTapAction) }
-                .onPencilSqueeze { phase in
-                    if case .ended = phase { pencilAction(UIPencilInteraction.preferredSqueezeAction) }
-                }
+                .onPencilSqueeze(perform: handleSqueeze)
         } else {
             editorScreen
         }
@@ -881,7 +1035,10 @@ private struct NotebookView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 pages
-                    .overlay(alignment: .bottomTrailing) { pageControls.padding(8) }
+                    .overlay(alignment: .bottomTrailing) {
+                        pageNavigation.padding(8).padding(.bottom, 12)
+                    }
+                if showsPageStrip { pageStrip }
             }
         }
         .overlay(alignment: .topTrailing) {
@@ -900,10 +1057,18 @@ private struct NotebookView: View {
             }
             .animation(editorMotion, value: focusMode)
         }
+        .overlay {
+            if let pencilPalette { contextualToolbar(at: pencilPalette) }
+        }
+        .onChange(of: activePage) { _, _ in pencilPalette = nil }
         .toolbar(focusMode || writingMode ? .hidden : .visible, for: .navigationBar)
-        .persistentSystemOverlays(focusMode ? .hidden : .automatic)
+        .persistentSystemOverlays(.hidden)
         .statusBarHidden(focusMode)
-        .background(PolyaColors.desk)
+        .background {
+            (dark ? Color(uiColor: .secondarySystemGroupedBackground) : PolyaColors.desk)
+                .ignoresSafeArea()
+        }
+        .ignoresSafeArea(.container, edges: .bottom)
         .navigationBarTitleDisplayMode(.inline)
         .navigationBarBackButtonHidden(!unsaved.isEmpty)
         .toolbar {
@@ -989,7 +1154,13 @@ private struct NotebookView: View {
         .onDisappear { audio.stop() }
         .sheet(isPresented: $exportSheet) {
             ExportSheet(name: book.title, pageName: "\(book.title), лист \(pageNumber)", board: book.board,
-                        render: { try exportData($0) }, notion: { sendToNotion() })
+                        pages: book.pages, currentPage: activePage, dark: dark,
+                        preview: { id in FirstPageCover(library: library, book: book, page: id, dark: dark, visible: true) },
+                        render: { try exportData($0) },
+                        renderPages: { ids in
+                            guard flush() else { throw CocoaError(.fileWriteUnknown) }
+                            return try makePDF(pages: ids)
+                        }, notion: { sendToNotion() })
         }
         .alert("Экспорт", isPresented: Binding(
             get: { exportError != nil },
@@ -1002,7 +1173,7 @@ private struct NotebookView: View {
     private var pages: some View {
         GeometryReader { viewport in
             let width = viewport.size.width
-            let height = focusMode ? viewport.size.height : width * Paper.size.height / Paper.size.width
+            let height = viewport.size.height
             let scroll = ScrollView {
                 LazyVStack(spacing: 14) {
                     ForEach(book.pages, id: \.self) { id in
@@ -1127,11 +1298,7 @@ private struct NotebookView: View {
                                 paletteTool = item
                             }
                         } label: {
-                            Image(systemName: item.icon)
-                                .frame(width: 44, height: 44)
-                                .background(isSelected(item) ? PolyaColors.accent.opacity(0.18) : .clear,
-                                            in: Capsule())
-                                .foregroundStyle(isSelected(item) ? PolyaColors.accent : Color.primary)
+                            toolbarToolGlyph(item)
                                 .animation(editorMotion, value: isSelected(item))
                         }
                         .buttonStyle(.plain)
@@ -1313,6 +1480,153 @@ private struct NotebookView: View {
         }
     }
 
+    private func contextualToolbar(at anchor: UnitPoint) -> some View {
+        GeometryReader { proxy in
+            let width = min(306, max(0, proxy.size.width - 16))
+            let height: CGFloat = 108
+            let x = anchor.x * proxy.size.width
+            let y = anchor.y * proxy.size.height
+            let centerX = min(max(x, width / 2 + 8), proxy.size.width - width / 2 - 8)
+            let desiredY = y > height + 22 ? y - height / 2 - 14 : y + height / 2 + 14
+            let centerY = min(max(desiredY, height / 2 + 8), proxy.size.height - height / 2 - 8)
+            ZStack {
+                Color.clear.contentShape(Rectangle()).onTapGesture { pencilPalette = nil }
+                    .accessibilityHidden(true)
+                VStack(spacing: 0) {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 2) { contextualTools }
+                        ScrollView(.horizontal) { HStack(spacing: 2) { contextualTools } }.scrollIndicators(.hidden)
+                    }
+                    Divider().padding(.horizontal, 6)
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 0) { contextualSettings }
+                        ScrollView(.horizontal) { HStack(spacing: 0) { contextualSettings } }.scrollIndicators(.hidden)
+                    }
+                }
+                .padding(.horizontal, 8)
+                .frame(width: width, height: height)
+                .background(.regularMaterial, in: .rect(cornerRadius: 24))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 24)
+                        .strokeBorder(Color.primary.opacity(0.12))
+                        .allowsHitTesting(false)
+                }
+                .shadow(color: .black.opacity(dark ? 0.42 : 0.20), radius: 14, y: 5)
+                .position(x: centerX, y: centerY)
+                .accessibilityAction(.escape) { pencilPalette = nil }
+            }
+        }
+    }
+
+    private var contextualTools: some View {
+        ForEach([WritingTool.pen, .pencil, .highlighter, .eraser, .lasso, .ruler], id: \.self) { item in
+            Button {
+                selectTool(item)
+            } label: {
+                toolbarToolGlyph(item)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(item.title)
+            .accessibilityAddTraits(isSelected(item) ? .isSelected : [])
+        }
+    }
+
+    private func toolbarToolGlyph(_ item: WritingTool) -> some View {
+        Image(systemName: item.icon)
+            .font(.system(size: 20, weight: isSelected(item) ? .semibold : .medium))
+            .frame(width: 44, height: 44)
+            .background(isSelected(item) ? PolyaColors.accent.opacity(0.15) : .clear,
+                        in: .rect(cornerRadius: 12))
+            .foregroundStyle(isSelected(item) ? PolyaColors.accent : Color.primary)
+    }
+
+    @ViewBuilder
+    private var contextualSettings: some View {
+        ForEach([InkTone.neutral, .blue, .red], id: \.self) { tone in
+            let selected = tone == .neutral ? neutralInk : !neutralInk && ink == Color(uiColor: tone.uiColor)
+            Button { applyContextualInk(tone) } label: {
+                Circle()
+                    .fill(tone == .neutral ? Color.primary : Color(uiColor: tone.uiColor))
+                    .frame(width: 18, height: 18)
+                    .padding(4)
+                    .overlay {
+                        Circle().strokeBorder(selected ? PolyaColors.accent : .clear, lineWidth: 2)
+                    }
+                    .frame(width: 44, height: 44)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(tone.rawValue)
+            .accessibilityAddTraits(selected ? .isSelected : [])
+        }
+        Menu {
+            ForEach(InkTone.allCases, id: \.self) { tone in
+                Button(tone.rawValue) { applyContextualInk(tone) }
+            }
+        } label: {
+            Image(systemName: "ellipsis.circle")
+                .font(.system(size: 20))
+                .frame(width: 44, height: 44)
+        }
+        .accessibilityLabel("Другие цвета")
+        Divider().frame(height: 21).padding(.horizontal, 8)
+        let item = tool.drawsInk || tool == .eraser ? tool : lastInkTool
+        let thickness = toolWidth(item)
+        let widths = item == .eraser ? eraserMode.widths : item.inkWidths
+        Menu {
+            ForEach(widths, id: \.self) { width in
+                Button {
+                    thickness.wrappedValue = width
+                } label: {
+                    let value = Double(width).formatted(.number.precision(.fractionLength(0...1)))
+                    if thickness.wrappedValue == width { Label("\(value) пт", systemImage: "checkmark") }
+                    else { Text("\(value) пт") }
+                }
+            }
+        } label: {
+            HStack(spacing: 6) {
+                Capsule().frame(width: 16, height: min(9, max(2, thickness.wrappedValue)))
+                Text(Double(thickness.wrappedValue), format: .number.precision(.fractionLength(0...1)))
+                    .font(.caption.monospacedDigit())
+            }
+            .frame(minWidth: 64, minHeight: 44)
+        }
+        .accessibilityLabel("Толщина")
+        .accessibilityValue("\(Double(thickness.wrappedValue).formatted()) пт")
+    }
+
+    private func applyContextualInk(_ tone: InkTone) {
+        if !tool.drawsInk { selectTool(lastInkTool) }
+        neutralInk = tone == .neutral
+        ink = Color(uiColor: tone.uiColor)
+    }
+
+    @available(iOS 17.5, *)
+    private func handleSqueeze(_ phase: PencilSqueezeGesturePhase) {
+        switch phase {
+        case .active(let value):
+            if let hover = value.hoverPose { squeezeAnchor = hover.anchor }
+        case .failed:
+            squeezeAnchor = nil
+        case .ended(let value):
+            let anchor = value.hoverPose?.anchor ?? squeezeAnchor
+            squeezeAnchor = nil
+            let action = UIPencilInteraction.preferredSqueezeAction
+            switch action {
+            case .showContextualPalette, .showColorPalette, .showInkAttributes:
+                if pencilPalette != nil {
+                    pencilPalette = nil
+                } else if let anchor {
+                    paletteOpen = false
+                    paletteTool = nil
+                    pencilPalette = anchor
+                }
+            default:
+                pencilPalette = nil
+                pencilAction(action)
+            }
+        }
+    }
+
     @available(iOS 17.5, *)
     private func pencilAction(_ action: UIPencilPreferredAction) {
         switch action {
@@ -1324,6 +1638,70 @@ private struct NotebookView: View {
         case .ignore, .runSystemShortcut: break
         @unknown default: break
         }
+    }
+
+    private var pageNavigation: some View {
+        HStack(spacing: 2) {
+            Button {
+                showsPageStrip.toggle()
+            } label: {
+                Image(systemName: showsPageStrip ? "rectangle.split.3x1.fill" : "rectangle.split.3x1")
+                    .foregroundStyle(showsPageStrip ? PolyaColors.accent : Color.primary)
+                    .frame(width: 44, height: 44)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(showsPageStrip ? "Скрыть миниатюры листов" : "Показать миниатюры листов")
+            Divider().frame(height: 20)
+            pageControls
+        }
+        .modifier(GlassPanel())
+    }
+
+    private var pageStrip: some View {
+        ScrollViewReader { scroll in
+            ScrollView(.horizontal) {
+                LazyHStack(spacing: 10) {
+                    ForEach(Array(book.pages.enumerated()), id: \.element) { index, id in
+                        let selected = activePage == id
+                        Button {
+                            go(to: id)
+                        } label: {
+                            VStack(spacing: 3) {
+                                FirstPageCover(library: library, book: book, page: id, dark: dark, visible: true)
+                                    .padding(-4)
+                                    .frame(width: 48, height: 59)
+                                    .background(PolyaColors.panel, in: .rect(cornerRadius: 7))
+                                    .overlay {
+                                        RoundedRectangle(cornerRadius: 7)
+                                            .strokeBorder(selected ? PolyaColors.accent : .secondary.opacity(0.25),
+                                                          lineWidth: selected ? 2 : 1)
+                                    }
+                                Text(index + 1, format: .number)
+                                    .font(.caption2.monospacedDigit().weight(selected ? .semibold : .regular))
+                                    .foregroundStyle(selected ? PolyaColors.accent : Color.secondary)
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Лист \(index + 1)")
+                        .accessibilityAddTraits(selected ? .isSelected : [])
+                        .id(id)
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 7)
+            }
+            .scrollIndicators(.hidden)
+            .onChange(of: activePage, initial: true) { _, id in
+                guard let id else { return }
+                scroll.scrollTo(id, anchor: .center)
+            }
+        }
+        .frame(height: 86)
+        .background(.bar)
+        .overlay(alignment: .top) { Divider() }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Миниатюры листов")
     }
 
     private var pageControls: some View {
@@ -1357,9 +1735,8 @@ private struct NotebookView: View {
             Image(systemName: "doc.on.doc")
                 .font(.subheadline)
                 .frame(width: 44, height: 44)
-                .background(.regularMaterial, in: Circle())
         }
-        .accessibilityLabel("Листы, \(pageNumber) из \(book.pages.count)")
+        .accessibilityLabel("Действия с листами, \(pageNumber) из \(book.pages.count)")
     }
 
     private var pageOverview: some View {
@@ -1430,12 +1807,19 @@ private struct NotebookView: View {
         book.importedPages?[id].flatMap { sourcePDF?.page(at: $0) }
     }
 
-    private func makePDF() throws -> Data {
-        if book.importedPages != nil && sourcePDF == nil { throw CocoaError(.fileReadCorruptFile) }
-        let drawings = try book.pages.map { id in
+    private func makePDF(pages: [UUID]? = nil) throws -> Data {
+        let ids = pages ?? book.pages
+        guard !ids.isEmpty else { throw CocoaError(.fileReadNoSuchFile) }
+        let backgrounds = try ids.map { id in
+            let pdf = background(id)
+            if book.importedPages?[id] != nil && pdf == nil { throw CocoaError(.fileReadCorruptFile) }
+            return pdf
+        }
+        let drawings = try ids.map { id in
             try library.drawing(id).map { try PKDrawing(data: $0) } ?? PKDrawing()
         }
-        return Paper.pdf(drawings, dark: dark, board: book.board, style: style, backgrounds: book.pages.map { background($0) }, texts: book.pages.map { book.pageText?[$0] ?? "" })
+        return Paper.pdf(drawings, dark: dark, board: book.board, style: style,
+                         backgrounds: backgrounds, texts: ids.map { book.pageText?[$0] ?? "" })
     }
 
     private func recognizePage() {

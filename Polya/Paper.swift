@@ -433,7 +433,10 @@ final class PaperScrollView: UIScrollView, UIScrollViewDelegate {
         delegate = self
         maximumZoomScale = 3
         panGestureRecognizer.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
-        if !board { panGestureRecognizer.minimumNumberOfTouches = 2 }
+        if !board {
+            panGestureRecognizer.minimumNumberOfTouches = 2
+            showsHorizontalScrollIndicator = false
+        }
         delaysContentTouches = false
         contentInsetAdjustmentBehavior = .never
         canvas.backgroundColor = .clear
@@ -455,7 +458,10 @@ final class PaperScrollView: UIScrollView, UIScrollViewDelegate {
         super.layoutSubviews()
         guard bounds.width > 0, bounds.height > 0 else { return }
         if bounds.size != previousSize {
-            let fit = min(bounds.width / paperSize.width, bounds.height / paperSize.height)
+            let padding: CGFloat = board ? 0 : 24
+            let fitted = min(max(1, bounds.width - padding) / paperSize.width,
+                             max(1, bounds.height - padding) / paperSize.height)
+            let fit = board ? fitted : min(1, fitted)
             let wasFitted = previousSize == .zero || abs(zoomScale - minimumZoomScale) < 0.001
             let initial = previousSize == .zero
             previousSize = bounds.size
