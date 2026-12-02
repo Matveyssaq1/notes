@@ -1172,7 +1172,7 @@ private struct NotebookView: View {
             if let pencilPalette { contextualToolbar(at: pencilPalette) }
         }
         .onChange(of: activePage) { _, _ in pencilPalette = nil }
-        .toolbar(focusMode || writingMode ? .hidden : .visible, for: .navigationBar)
+        .toolbar(focusMode ? .hidden : .visible, for: .navigationBar)
         .persistentSystemOverlays(.hidden)
         .statusBarHidden(focusMode)
         .background { PolyaColors.desk.ignoresSafeArea() }
@@ -1187,6 +1187,9 @@ private struct NotebookView: View {
                 Button("На весь экран", systemImage: "arrow.up.left.and.arrow.down.right") { focusMode = true }
                 Menu("Действия", systemImage: "ellipsis.circle") {
                     AppearanceMenu()
+                    Button(writingMode ? "Показать вкладки" : "Скрыть вкладки", systemImage: "rectangle.on.rectangle") {
+                        writingMode.toggle()
+                    }
                     Button("Переименовать", systemImage: "square.and.pencil") { name = book.title; renaming = true }
                     Menu("Разметка бумаги", systemImage: "square.grid.3x3") {
                         ForEach(PaperStyle.allCases, id: \.self) { kind in
@@ -1310,8 +1313,7 @@ private struct NotebookView: View {
                    eraserMode: eraserMode, dark: dark, style: style,
                    ink: uiInk, neutralInk: neutralInk, width: toolWidth(tool).wrappedValue,
                    ruler: ruler && id == activePage, straighten: straighten, scratchErase: scratchErase,
-                   board: book.board, backgroundPage: background(id),
-                   toggleTabs: focusMode ? nil : { writingMode.toggle() }, didChange: { changed in
+                   board: book.board, backgroundPage: background(id), didChange: { changed in
             unsaved[id] = changed
             _ = flush()
         }, registerCanvas: { view in
@@ -2088,7 +2090,6 @@ private struct StoredPage: View {
     let scratchErase: Bool
     let board: Bool
     let backgroundPage: PDFPage?
-    let toggleTabs: (() -> Void)?
     let didChange: (PKDrawing) -> Void
     let registerCanvas: (WritingCanvas) -> Void
     @State private var drawing: PKDrawing?
@@ -2099,7 +2100,7 @@ private struct StoredPage: View {
             if let drawing {
                 PaperEditor(drawing: drawing, text: text, tool: tool, figure: figure, eraserMode: eraserMode, dark: dark, style: style, ink: ink, neutralInk: neutralInk, width: width,
                             ruler: ruler, straighten: straighten, scratchErase: scratchErase, board: board,
-                            backgroundPage: backgroundPage, toggleTabs: toggleTabs,
+                            backgroundPage: backgroundPage,
                             didChange: { newest in
                                 self.drawing = newest
                                 didChange(newest)

@@ -220,7 +220,42 @@ enum WritingTool: String, CaseIterable {
 
 final class WritingCanvas: PKCanvasView {
     private let history = UndoManager()
+    private weak var systemEditMenu: UIEditMenuInteraction?
     override var undoManager: UndoManager? { history }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window != nil {
+            configureEditGestures()
+            DispatchQueue.main.async { [weak self] in self?.configureEditGestures() }
+        }
+    }
+
+    func showSelectionMenu(at point: CGPoint) {
+        configureEditGestures()
+        guard let systemEditMenu, let target = systemEditMenu.view else { return }
+        let source = convert(point, to: target)
+        systemEditMenu.presentEditMenu(with: UIEditMenuConfiguration(identifier: nil, sourcePoint: source))
+    }
+
+    private func configureEditGestures() {
+        let pencilAndPointer = [UITouch.TouchType.pencil, .indirectPointer].map { NSNumber(value: $0.rawValue) }
+        func prepare(_ view: UIView, insideMenu: Bool) {
+            let menu = view.interactions.compactMap { $0 as? UIEditMenuInteraction }.first
+            if let menu { systemEditMenu = menu }
+            let isEditingView = insideMenu || menu != nil
+            if isEditingView {
+                for gesture in view.gestureRecognizers ?? []
+                    where gesture is UITapGestureRecognizer || gesture is UILongPressGestureRecognizer {
+                    if gesture.allowedTouchTypes != pencilAndPointer {
+                        gesture.allowedTouchTypes = pencilAndPointer
+                    }
+                }
+            }
+            for child in view.subviews { prepare(child, insideMenu: isEditingView) }
+        }
+        prepare(self, insideMenu: false)
+    }
 
     func replaceDrawing(_ next: PKDrawing, undoDrawing: PKDrawing? = nil) {
         registerDrawingUndo(undoDrawing ?? drawing)
@@ -229,6 +264,31 @@ final class WritingCanvas: PKCanvasView {
 
     func registerDrawingUndo(_ previous: PKDrawing) {
         history.registerUndo(withTarget: self) { $0.replaceDrawing(previous) }
+    }
+}
+
+private final class CanvasLongPress: UILongPressGestureRecognizer {
+    init() {
+        super.init(target: nil, action: nil)
+        addTarget(self, action: #selector(showMenu))
+        allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+        numberOfTouchesRequired = 1
+        minimumPressDuration = 0.55
+        allowableMovement = 9
+    }
+
+    override func canPrevent(_ preventedGestureRecognizer: UIGestureRecognizer) -> Bool { false }
+
+    @objc private func showMenu() {
+        guard state == .began, let viewport = view else { return }
+        var target = viewport.hitTest(location(in: viewport), with: nil)
+        while let current = target {
+            if let canvas = current as? WritingCanvas {
+                canvas.showSelectionMenu(at: location(in: canvas))
+                return
+            }
+            target = current.superview
+        }
     }
 }
 
@@ -573,6 +633,61 @@ final class BoardGridView: GridView {
     override class var layerClass: AnyClass { CATiledLayer.self }
 }
 
+private final class NotebookPinchGesture: UIGestureRecognizer {
+    private var fingers: [UITouch] = []
+    private var startDistance: CGFloat = 0
+    private(set) var scale: CGFloat = 1
+    private(set) var center = CGPoint.zero
+
+    override func canBePrevented(by preventingGestureRecognizer: UIGestureRecognizer) -> Bool { false }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        let incoming = touches.filter { $0.type != .pencil }
+        guard !incoming.isEmpty else { return }
+        fingers.append(contentsOf: incoming)
+        if fingers.count == 2, let distance = measure() {
+            startDistance = distance
+            scale = 1
+            state = .began
+        } else if fingers.count > 2 {
+            state = state == .possible ? .failed : .cancelled
+        }
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
+        guard fingers.count == 2, startDistance > 0, let distance = measure() else { return }
+        scale = distance / startDistance
+        state = .changed
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
+        if fingers.contains(where: { touches.contains($0) }) {
+            state = state == .possible ? .failed : .ended
+        }
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
+        if fingers.contains(where: { touches.contains($0) }) {
+            state = .cancelled
+        }
+    }
+
+    override func reset() {
+        fingers.removeAll()
+        startDistance = 0
+        scale = 1
+        super.reset()
+    }
+
+    private func measure() -> CGFloat? {
+        guard let view else { return nil }
+        let first = fingers[0].location(in: view)
+        let second = fingers[1].location(in: view)
+        center = CGPoint(x: (first.x + second.x) / 2, y: (first.y + second.y) / 2)
+        return max(1, hypot(second.x - first.x, second.y - first.y))
+    }
+}
+
 struct NotebookScrollRequest: Equatable {
     let id = UUID()
     let page: UUID
@@ -611,6 +726,8 @@ struct NotebookViewport<Page: View>: UIViewControllerRepresentable {
         private var processedRequest: UUID?
         private var needsRefresh = false
         private var isLayingOut = false
+        private var pinchScale: CGFloat?
+        private var pinchAnchor = CGPoint.zero
 
         override func loadView() {
             view = scroll
@@ -618,8 +735,15 @@ struct NotebookViewport<Page: View>: UIViewControllerRepresentable {
             scroll.delegate = self
             scroll.contentInsetAdjustmentBehavior = .never
             scroll.delaysContentTouches = false
+            scroll.canCancelContentTouches = true
             scroll.maximumZoomScale = 3
-            scroll.panGestureRecognizer.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+            let fingers = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+            scroll.panGestureRecognizer.allowedTouchTypes = fingers
+            scroll.pinchGestureRecognizer?.isEnabled = false
+            let pinch = NotebookPinchGesture(target: self, action: #selector(zoomNotebook(_:)))
+            pinch.requiresExclusiveTouchType = false
+            scroll.addGestureRecognizer(pinch)
+            scroll.addGestureRecognizer(CanvasLongPress())
             paperStack.backgroundColor = .clear
             scroll.addSubview(paperStack)
         }
@@ -644,7 +768,7 @@ struct NotebookViewport<Page: View>: UIViewControllerRepresentable {
             }
 
             needsRefresh = true
-            if !scroll.isDragging && !scroll.isDecelerating && !scroll.isZooming { refreshMountedPages() }
+            if !scroll.isDragging && !scroll.isDecelerating && pinchScale == nil { refreshMountedPages() }
             if viewportSize != .zero { processRequest() }
         }
 
@@ -678,6 +802,31 @@ struct NotebookViewport<Page: View>: UIViewControllerRepresentable {
             isLayingOut = false
             updateVisiblePages()
             processRequest()
+        }
+
+        @objc private func zoomNotebook(_ gesture: NotebookPinchGesture) {
+            switch gesture.state {
+            case .began:
+                pinchAnchor = paperStack.convert(gesture.center, from: scroll)
+                pinchScale = scroll.zoomScale
+                scroll.panGestureRecognizer.isEnabled = false
+            case .ended, .cancelled, .failed:
+                pinchScale = nil
+                scroll.panGestureRecognizer.isEnabled = true
+                refreshMountedPages()
+                return
+            default:
+                break
+            }
+
+            guard let pinchScale else { return }
+            let center = gesture.center
+            let focus = CGPoint(x: center.x - scroll.bounds.minX, y: center.y - scroll.bounds.minY)
+            let scale = min(scroll.maximumZoomScale, max(scroll.minimumZoomScale, pinchScale * gesture.scale))
+            scroll.setZoomScale(scale, animated: false)
+            let anchored = scroll.convert(pinchAnchor, from: paperStack)
+            let offset = CGPoint(x: anchored.x - focus.x, y: anchored.y - focus.y)
+            scroll.setContentOffset(clamped(offset), animated: false)
         }
 
         func viewForZooming(in scrollView: UIScrollView) -> UIView? { paperStack }
@@ -827,7 +976,9 @@ final class PaperScrollView: UIScrollView, UIScrollViewDelegate {
         delegate = self
         maximumZoomScale = 3
         panGestureRecognizer.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
-        if !board {
+        if board {
+            addGestureRecognizer(CanvasLongPress())
+        } else {
             isScrollEnabled = false
             pinchGestureRecognizer?.isEnabled = false
             showsHorizontalScrollIndicator = false
@@ -838,6 +989,7 @@ final class PaperScrollView: UIScrollView, UIScrollViewDelegate {
         canvas.backgroundColor = .clear
         canvas.isOpaque = false
         canvas.isScrollEnabled = false
+        canvas.pinchGestureRecognizer?.isEnabled = false
         canvas.drawingPolicy = .pencilOnly
         canvas.accessibilityLabel = "Лист для рукописного ввода"
         grid.isUserInteractionEnabled = false
@@ -899,13 +1051,11 @@ struct PaperEditor: UIViewRepresentable {
     let scratchErase: Bool
     var board = false
     var backgroundPage: PDFPage?
-    let toggleTabs: (() -> Void)?
     let didChange: (PKDrawing) -> Void
     let registerCanvas: (WritingCanvas) -> Void
 
     final class Coordinator: NSObject, PKCanvasViewDelegate, UIGestureRecognizerDelegate {
         var didChange: (PKDrawing) -> Void
-        var toggleTabs: (() -> Void)?
         fileprivate let pencilHold = PencilHold(target: nil, action: nil)
         fileprivate let strokeEraser = StrokeEraserGesture(target: nil, action: nil)
         fileprivate let figureGesture = FigureGesture(target: nil, action: nil)
@@ -921,8 +1071,6 @@ struct PaperEditor: UIViewRepresentable {
         private var renderingShape = false
 
         init(didChange: @escaping (PKDrawing) -> Void) { self.didChange = didChange }
-
-        @objc func paperTapped() { toggleTabs?() }
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
                                shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool { true }
@@ -990,15 +1138,6 @@ struct PaperEditor: UIViewRepresentable {
         let view = PaperScrollView(board: board)
         view.canvas.drawing = drawing
         view.canvas.delegate = context.coordinator
-        let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.paperTapped))
-        tap.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
-        tap.cancelsTouchesInView = false
-        view.sheet.addGestureRecognizer(tap)
-        view.canvas.accessibilityCustomActions = [UIAccessibilityCustomAction(name: "Показать или скрыть вкладки") { [weak coordinator = context.coordinator] _ in
-            guard let toggleTabs = coordinator?.toggleTabs else { return false }
-            toggleTabs()
-            return true
-        }]
         let strokeEraser = context.coordinator.strokeEraser
         strokeEraser.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.pencil.rawValue)]
         strokeEraser.isEnabled = false
@@ -1032,7 +1171,6 @@ struct PaperEditor: UIViewRepresentable {
         let darkInk = dark && backgroundPage == nil
         let previewInk = Paper.previewInk(tool.inkColor(ink), neutral: neutralInk && tool != .highlighter, dark: darkInk)
         coordinator.didChange = didChange
-        coordinator.toggleTabs = toggleTabs
         coordinator.straighten = straighten
         coordinator.scratchErase = scratchErase
         coordinator.ruler = ruler
