@@ -5,10 +5,70 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 private enum PolyaColors {
-    static let accent = Color(uiColor: .systemBlue)
-    static let background = Color(uiColor: .systemBackground)
-    static let panel = Color(uiColor: .secondarySystemBackground)
-    static let desk = Color(uiColor: .systemGroupedBackground)
+    static let accent = adaptive(light: 0x166359, dark: 0x87DFCD)
+    static let background = adaptive(light: 0xF6F5F1, dark: 0x14191A)
+    static let panel = adaptive(light: 0xFFFDFC, dark: 0x252F30)
+    static let desk = adaptive(light: 0xEEECE7, dark: 0x1A2223)
+    static let shelfTint = adaptive(light: 0xE1EDE8, dark: 0x263939)
+    static let border = adaptive(light: 0xD2DCD8, dark: 0x405052)
+
+    static var shelfBackground: some View {
+        LinearGradient(colors: [shelfTint, background, background],
+                       startPoint: .topLeading, endPoint: .bottomTrailing)
+    }
+
+    private static func adaptive(light: Int, dark: Int) -> Color {
+        Color(uiColor: UIColor { traits in
+            let hex = traits.userInterfaceStyle == .dark ? dark : light
+            return UIColor(red: CGFloat((hex >> 16) & 255) / 255,
+                           green: CGFloat((hex >> 8) & 255) / 255,
+                           blue: CGFloat(hex & 255) / 255, alpha: 1)
+        })
+    }
+}
+
+private enum AppAppearance: String, CaseIterable, Identifiable {
+    case system, light, dark
+
+    var id: Self { self }
+
+    var title: String {
+        switch self {
+        case .system: "Как в системе"
+        case .light: "Светлая"
+        case .dark: "Тёмная"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .system: "circle.lefthalf.filled"
+        case .light: "sun.max"
+        case .dark: "moon.stars"
+        }
+    }
+
+    var scheme: ColorScheme? {
+        switch self {
+        case .system: nil
+        case .light: .light
+        case .dark: .dark
+        }
+    }
+}
+
+private struct AppearanceMenu: View {
+    @AppStorage("notesAppearance") private var appearance = AppAppearance.system
+
+    var body: some View {
+        Menu("Тема оформления", systemImage: appearance.symbol) {
+            Picker("Тема оформления", selection: $appearance) {
+                ForEach(AppAppearance.allCases) { item in
+                    Label(item.title, systemImage: item.symbol).tag(item)
+                }
+            }
+        }
+    }
 }
 
 private extension CoverColor {
@@ -144,11 +204,13 @@ private enum ExportFormat: String, CaseIterable, Identifiable {
 @main
 struct PolyaApp: App {
     @StateObject private var library = Library()
+    @AppStorage("notesAppearance") private var appearance = AppAppearance.system
 
     var body: some Scene {
         WindowGroup {
             LibraryView(library: library)
                 .tint(PolyaColors.accent)
+                .preferredColorScheme(appearance.scheme)
         }
     }
 }
@@ -292,7 +354,7 @@ private struct Shelf: View {
             content
         }
         .animation(.smooth(duration: 0.25), value: railVisible)
-        .background(PolyaColors.background)
+        .background { PolyaColors.shelfBackground.ignoresSafeArea() }
         .navigationTitle(heading)
         .navigationBarTitleDisplayMode(.large)
         .toolbar {
@@ -320,6 +382,7 @@ private struct Shelf: View {
                 }
                 .labelStyle(.iconOnly)
                 Menu("Настройки", systemImage: "ellipsis.circle") {
+                    AppearanceMenu()
                     Button("Настройки Notion", systemImage: "gearshape") { notion = true }
                 }
                 .labelStyle(.iconOnly)
@@ -443,7 +506,7 @@ private struct Shelf: View {
         .padding(16)
         .padding(.top, 12)
         .frame(width: 218, alignment: .leading)
-        .background(.regularMaterial)
+        .background { PolyaColors.panel.opacity(0.64).ignoresSafeArea() }
     }
 
     private func railButton(_ title: String, symbol: String, favorites: Bool) -> some View {
@@ -479,7 +542,8 @@ private struct Shelf: View {
     }
 
     private var cards: some View {
-        LazyVGrid(columns: [GridItem(layout == .grid ? .adaptive(minimum: 190) : .flexible(), spacing: 20)], alignment: .leading, spacing: layout == .grid ? 24 : 4) {
+        LazyVGrid(columns: [GridItem(layout == .grid ? .adaptive(minimum: 164) : .flexible(), spacing: 16)],
+                  alignment: .leading, spacing: layout == .grid ? 18 : 4) {
             if layout == .finder, let folder {
                 Button { _ = path.popLast() } label: {
                     Label("Вверх", systemImage: "arrow.turn.left.up")
@@ -604,31 +668,36 @@ private struct Shelf: View {
     }
 
     private func card(_ title: String, subtitle: String, symbol: String, id: UUID, book: Notebook?) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            ZStack(alignment: .bottom) {
-                RoundedRectangle(cornerRadius: 16)
-                    .fill(book?.coverColor.map { $0.color.opacity(0.14) } ?? PolyaColors.panel)
-                    .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(.quaternary))
+        let tint = book?.coverColor?.color ?? PolyaColors.accent
+        return VStack(alignment: .leading, spacing: 8) {
+            ZStack {
+                LinearGradient(colors: [tint.opacity(dark ? 0.25 : 0.16), PolyaColors.panel],
+                               startPoint: .topLeading, endPoint: .bottomTrailing)
+                    .overlay(alignment: .center) {
+                        RoundedRectangle(cornerRadius: 15).strokeBorder(PolyaColors.border)
+                    }
                 if let book, !book.board, let page = book.pages.first {
                     FirstPageCover(library: library, book: book, page: page, dark: dark,
                                    visible: path.last == folder?.id)
                         .id(dark)
                 } else {
                     Image(systemName: symbol)
-                        .font(.system(size: 48, weight: .light))
-                        .foregroundStyle(book?.coverColor?.color ?? PolyaColors.accent)
+                        .font(.system(size: 36, weight: .medium))
+                        .foregroundStyle(tint)
+                        .frame(width: 72, height: 72)
+                        .background(PolyaColors.panel.opacity(0.78), in: .rect(cornerRadius: 20))
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .accessibilityHidden(true)
                 }
             }
-            .frame(height: 230)
+            .frame(height: 168)
             .overlay(alignment: .leading) {
                 if let cover = book?.coverColor {
-                    Rectangle().fill(cover.color).frame(width: 8)
+                    Capsule().fill(cover.color).frame(width: 4, height: 30).padding(.leading, 8)
                         .accessibilityHidden(true)
                 }
             }
-            .clipShape(.rect(cornerRadius: 16))
+            .clipShape(.rect(cornerRadius: 15))
             .overlay(alignment: .topTrailing) {
                 if favorites.contains(id.uuidString) {
                     Image(systemName: "star.fill")
@@ -641,12 +710,17 @@ private struct Shelf: View {
                 }
             }
             VStack(alignment: .leading, spacing: 3) {
-                Text(title).font(.headline).lineLimit(2)
+                Text(title).font(.headline.weight(.semibold)).lineLimit(2, reservesSpace: true)
                 Text(subtitle).font(.caption).foregroundStyle(.secondary)
             }
-            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-            .padding(.trailing, 44)
+            .frame(maxWidth: .infinity, minHeight: 43, alignment: .leading)
+            .padding(.leading, 5)
+            .padding(.trailing, 36)
         }
+        .padding(8)
+        .background(PolyaColors.panel, in: .rect(cornerRadius: 21))
+        .overlay { RoundedRectangle(cornerRadius: 21).strokeBorder(PolyaColors.border) }
+        .shadow(color: .black.opacity(dark ? 0.17 : 0.055), radius: 8, y: 4)
         .contentShape(.rect)
     }
 }
@@ -672,7 +746,7 @@ private struct FirstPageCover: View {
                 }
             }
             .accessibilityHidden(true)
-            .task(id: visible) {
+            .task(id: [visible, dark]) {
                 guard visible else { return }
                 let pdf = (book.importedPages?[page]).flatMap { number in
                     PDFDocument(url: library.importedPDFURL(book.id))?.page(at: number)
@@ -927,6 +1001,38 @@ private struct ExportPagePicker: View {
     }
 }
 
+private enum PageBrowserMode: String, Identifiable {
+    case pages, outline
+    var id: Self { self }
+
+    var title: String { self == .pages ? "Листы" : "Оглавление" }
+    var symbol: String { self == .pages ? "square.grid.2x2" : "list.bullet.indent" }
+    var other: Self { self == .pages ? .outline : .pages }
+}
+
+private struct PageBrowserSheet<Content: View>: View {
+    @Environment(\.dismiss) private var dismiss
+    @State var mode: PageBrowserMode
+    @ViewBuilder let content: (PageBrowserMode) -> Content
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                content(mode)
+            }
+            .background(PolyaColors.background)
+            .navigationTitle(mode.title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button(mode.other.title, systemImage: mode.other.symbol) { mode = mode.other }
+                }
+                ToolbarItem(placement: .confirmationAction) { Button("Готово") { dismiss() } }
+            }
+        }
+    }
+}
+
 private struct NotebookView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ObservedObject var library: Library
@@ -939,11 +1045,11 @@ private struct NotebookView: View {
     let selectTab: (UUID) -> Void
     let closeTab: (UUID) -> Void
     @State private var writingMode = false
-    @State private var pullingForPage = false
-    @State private var pagePull: CGFloat = 0
-    @State private var pageBrowser = false
+    @State private var pageBrowser: PageBrowserMode?
     @State private var showsPageStrip = false
-    @State private var bookmarksOnly = false
+    @State private var bookmarkToName: UUID?
+    @State private var bookmarkName = ""
+    @State private var pageJump: NotebookScrollRequest?
     @State private var textPage: UUID?
     @State private var textDraft = ""
     @State private var recognizing = false
@@ -951,6 +1057,7 @@ private struct NotebookView: View {
     @State private var pageToDelete: UUID?
     @State private var unsaved: [UUID: PKDrawing] = [:]
     @State private var tool = WritingTool.pen
+    @AppStorage("writingFigure") private var figure = DrawingFigure.rectangle
     @AppStorage("writingEraserMode") private var eraserMode = EraserMode.strokes
     @State private var ink = Color.black
     @State private var neutralInk = true
@@ -988,6 +1095,10 @@ private struct NotebookView: View {
     private var pageNumber: Int { activePage.flatMap { book.pages.firstIndex(of: $0) }.map { $0 + 1 } ?? 1 }
     private var savedWidths: [String: CGFloat] { (try? JSONDecoder().decode([String: CGFloat].self, from: writingWidths)) ?? [:] }
     private var uiInk: UIColor { neutralInk ? .black : UIColor(ink) }
+    private var displayedNeutralInk: Color {
+        let usesDarkPaper = dark && activePage.flatMap { book.importedPages?[$0] } == nil
+        return usesDarkPaper ? .white : .black
+    }
 
     private func toolWidth(_ item: WritingTool) -> Binding<CGFloat> {
         let isEraser = item == .eraser
@@ -1064,10 +1175,7 @@ private struct NotebookView: View {
         .toolbar(focusMode || writingMode ? .hidden : .visible, for: .navigationBar)
         .persistentSystemOverlays(.hidden)
         .statusBarHidden(focusMode)
-        .background {
-            (dark ? Color(uiColor: .secondarySystemGroupedBackground) : PolyaColors.desk)
-                .ignoresSafeArea()
-        }
+        .background { PolyaColors.desk.ignoresSafeArea() }
         .ignoresSafeArea(.container, edges: .bottom)
         .navigationBarTitleDisplayMode(.inline)
         .navigationBarBackButtonHidden(!unsaved.isEmpty)
@@ -1078,6 +1186,7 @@ private struct NotebookView: View {
                 }.labelStyle(.iconOnly)
                 Button("На весь экран", systemImage: "arrow.up.left.and.arrow.down.right") { focusMode = true }
                 Menu("Действия", systemImage: "ellipsis.circle") {
+                    AppearanceMenu()
                     Button("Переименовать", systemImage: "square.and.pencil") { name = book.title; renaming = true }
                     Menu("Разметка бумаги", systemImage: "square.grid.3x3") {
                         ForEach(PaperStyle.allCases, id: \.self) { kind in
@@ -1137,13 +1246,25 @@ private struct NotebookView: View {
             Button("Удалить лист", role: .destructive) {
                 guard let id = pageToDelete, flush() else { return }
                 let remaining = book.pages.filter { $0 != id }
-                if library.deletePage(book.id, page: id) {
-                    position = remaining.first
+                if library.deletePage(book.id, page: id), let next = remaining.first {
+                    go(to: next)
                 }
                 pageToDelete = nil
             }
         } message: { Text("Рукопись на этом листе будет удалена без возможности отмены.") }
-        .sheet(isPresented: $pageBrowser) { pageOverview }
+        .alert("Название в оглавлении", isPresented: Binding(
+            get: { bookmarkToName != nil }, set: { if !$0 { bookmarkToName = nil } }
+        )) {
+            TextField("Например, «Интегралы»", text: $bookmarkName)
+            Button("Отмена", role: .cancel) {}
+            Button("Сохранить") {
+                if let bookmarkToName { library.setBookmarkTitle(bookmarkName, book: book.id, page: bookmarkToName) }
+            }
+            .disabled(bookmarkName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }
+        .sheet(item: $pageBrowser) { mode in
+            PageBrowserSheet(mode: mode) { mode in pageOverview(mode) }
+        }
         .sheet(isPresented: $settings) { NotionSettings() }
         .sheet(isPresented: $showAudio) { AudioSheet(audio: audio, library: library, book: book.id) }
         .task(id: book.id) {
@@ -1171,65 +1292,11 @@ private struct NotebookView: View {
     }
 
     private var pages: some View {
-        GeometryReader { viewport in
-            let width = viewport.size.width
-            let height = viewport.size.height
-            let scroll = ScrollView {
-                LazyVStack(spacing: 14) {
-                    ForEach(book.pages, id: \.self) { id in
-                        editor(id)
-                            .frame(width: width, height: height)
-                            .clipped()
-                            .id(id)
-                    }
-                }
-                .scrollTargetLayout()
-            }
-            .scrollPosition(id: $position, anchor: .top)
-            .scrollBounceBehavior(.always, axes: .vertical)
-            if #available(iOS 18.0, *) {
-                scroll
-                    .onScrollGeometryChange(for: CGFloat.self, of: pagePullProgress) { _, progress in
-                        if pullingForPage { pagePull = progress }
-                    }
-                    .onScrollPhaseChange { old, new, context in
-                        pullingForPage = new == .interacting
-                        pagePull = pullingForPage ? pagePullProgress(context.geometry) : 0
-                        if old == .interacting, new == .decelerating || new == .idle,
-                           pagePullProgress(context.geometry) == 1 {
-                            appendPage()
-                        }
-                    }
-                    .overlay(alignment: .bottom) {
-                        ZStack {
-                            Circle().strokeBorder(.secondary.opacity(0.25), lineWidth: 3)
-                            Circle().trim(from: 0, to: pagePull)
-                                .stroke(PolyaColors.accent, style: StrokeStyle(lineWidth: 3, lineCap: .round))
-                                .rotationEffect(.degrees(-90))
-                            Image(systemName: pagePull == 1 ? "checkmark" : "plus")
-                        }
-                        .frame(width: 36, height: 36)
-                        .padding(8)
-                        .background(.regularMaterial, in: Circle())
-                        .padding(.bottom, 8)
-                        .allowsHitTesting(false)
-                        .opacity(min(1, pagePull * 4))
-                        .animation(editorMotion, value: pullingForPage)
-                        .accessibilityHidden(pagePull == 0)
-                        .accessibilityLabel("Новый лист")
-                        .accessibilityValue(Text(pagePull, format: .percent.precision(.fractionLength(0))))
-                    }
-            } else {
-                scroll
-            }
+        NotebookViewport(pages: book.pages, initialPage: position, request: pageJump, didShowPage: { page in
+            if position != page { position = page }
+        }) { page in
+            editor(page)
         }
-    }
-
-    @available(iOS 18.0, *)
-    private func pagePullProgress(_ geometry: ScrollGeometry) -> CGFloat {
-        let bottom = max(-geometry.contentInsets.top,
-                         geometry.contentSize.height - geometry.containerSize.height + geometry.contentInsets.bottom)
-        return min(1, max(0, (geometry.contentOffset.y - bottom) / 52))
     }
 
     private func appendPage() {
@@ -1239,8 +1306,9 @@ private struct NotebookView: View {
     }
 
     private func editor(_ id: UUID) -> some View {
-        StoredPage(library: library, id: id, text: book.pageText?[id] ?? "", tool: tool, eraserMode: eraserMode, dark: dark, style: style,
-                   ink: uiInk, width: toolWidth(tool).wrappedValue,
+        StoredPage(library: library, id: id, text: book.pageText?[id] ?? "", tool: tool, figure: figure,
+                   eraserMode: eraserMode, dark: dark, style: style,
+                   ink: uiInk, neutralInk: neutralInk, width: toolWidth(tool).wrappedValue,
                    ruler: ruler && id == activePage, straighten: straighten, scratchErase: scratchErase,
                    board: book.board, backgroundPage: background(id),
                    toggleTabs: focusMode ? nil : { writingMode.toggle() }, didChange: { changed in
@@ -1318,13 +1386,14 @@ private struct NotebookView: View {
             }
             .scrollIndicators(.hidden)
             .frame(maxWidth: CGFloat(max(pinned.count, 1)) * 47 + 6)
+            figureTool
             Divider().frame(height: 22)
             Button {
                 paletteTool = nil
                 paletteOpen.toggle()
             } label: {
                 Circle()
-                    .fill(neutralInk ? Color.primary : ink)
+                    .fill(neutralInk ? displayedNeutralInk : ink)
                     .frame(width: 20, height: 20)
                     .padding(3)
                     .overlay(Circle().strokeBorder(.secondary, lineWidth: 1))
@@ -1345,11 +1414,13 @@ private struct NotebookView: View {
             }.labelStyle(.iconOnly).frame(width: 44, height: 44)
 
         }
-        .padding(.horizontal, 6)
-        .padding(.vertical, 3)
-        .modifier(GlassPanel())
         .padding(.horizontal, 8)
-        .padding(.vertical, 8)
+        .padding(.vertical, 5)
+        .background(PolyaColors.panel, in: .rect(cornerRadius: 20))
+        .overlay { RoundedRectangle(cornerRadius: 20).strokeBorder(PolyaColors.border).allowsHitTesting(false) }
+        .shadow(color: .black.opacity(dark ? 0.22 : 0.08), radius: 12, y: 5)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 9)
         .frame(maxWidth: .infinity)
     }
 
@@ -1380,7 +1451,7 @@ private struct NotebookView: View {
                         ink = Color(uiColor: tone.uiColor)
                     } label: {
                         Circle()
-                            .fill(tone == .neutral ? Color.primary : Color(uiColor: tone.uiColor))
+                            .fill(tone == .neutral ? displayedNeutralInk : Color(uiColor: tone.uiColor))
                             .frame(width: 30, height: 30)
                             .padding(3)
                             .overlay {
@@ -1396,7 +1467,7 @@ private struct NotebookView: View {
             ColorPicker("Свой цвет", selection: Binding(get: { ink }, set: { ink = $0; neutralInk = false }),
                         supportsOpacity: false)
             Divider()
-            let previewColor = neutralInk && item != .highlighter ? Color.primary : Color(uiColor: item.inkColor(uiInk))
+            let previewColor = neutralInk && item != .highlighter ? displayedNeutralInk : Color(uiColor: item.inkColor(uiInk))
             widthPicker("Толщина, пт", widths: item.inkWidths, selection: toolWidth(item), color: previewColor)
             Button("Готово") { paletteOpen = false; paletteTool = nil }
         }
@@ -1440,7 +1511,7 @@ private struct NotebookView: View {
     private var tools: some View {
         Form {
             Section("На панели") {
-                ForEach(WritingTool.allCases, id: \.self) { item in
+                ForEach(WritingTool.allCases.filter { $0 != .figure }, id: \.self) { item in
                     Toggle(isOn: Binding(get: { pinned.contains(item) }, set: { visible in
                         var list = pinned
                         if visible {
@@ -1471,18 +1542,18 @@ private struct NotebookView: View {
     private func selectTool(_ item: WritingTool) {
         if item == .ruler {
             ruler.toggle()
-            if ruler && !tool.drawsInk { selectTool(lastInkTool) }
+            if ruler && (!tool.drawsInk || tool == .figure) { selectTool(lastInkTool) }
         } else if item != tool {
             previousTool = tool
             tool = item
-            if item.drawsInk { lastInkTool = item }
-            if !item.drawsInk { ruler = false }
+            if item.drawsInk && item != .figure { lastInkTool = item }
+            if !item.drawsInk || item == .figure { ruler = false }
         }
     }
 
     private func contextualToolbar(at anchor: UnitPoint) -> some View {
         GeometryReader { proxy in
-            let width = min(306, max(0, proxy.size.width - 16))
+            let width = min(350, max(0, proxy.size.width - 16))
             let height: CGFloat = 108
             let x = anchor.x * proxy.size.width
             let y = anchor.y * proxy.size.height
@@ -1505,10 +1576,10 @@ private struct NotebookView: View {
                 }
                 .padding(.horizontal, 8)
                 .frame(width: width, height: height)
-                .background(.regularMaterial, in: .rect(cornerRadius: 24))
+                .background(PolyaColors.panel, in: .rect(cornerRadius: 24))
                 .overlay {
                     RoundedRectangle(cornerRadius: 24)
-                        .strokeBorder(Color.primary.opacity(0.12))
+                        .strokeBorder(PolyaColors.border)
                         .allowsHitTesting(false)
                 }
                 .shadow(color: .black.opacity(dark ? 0.42 : 0.20), radius: 14, y: 5)
@@ -1518,6 +1589,7 @@ private struct NotebookView: View {
         }
     }
 
+    @ViewBuilder
     private var contextualTools: some View {
         ForEach([WritingTool.pen, .pencil, .highlighter, .eraser, .lasso, .ruler], id: \.self) { item in
             Button {
@@ -1529,10 +1601,30 @@ private struct NotebookView: View {
             .accessibilityLabel(item.title)
             .accessibilityAddTraits(isSelected(item) ? .isSelected : [])
         }
+        figureTool
+    }
+
+    private var figureTool: some View {
+        Menu {
+            ForEach(DrawingFigure.allCases, id: \.self) { item in
+                Button {
+                    figure = item
+                    selectTool(.figure)
+                    pencilPalette = nil
+                } label: {
+                    Label(item.title, systemImage: tool == .figure && figure == item ? "checkmark" : item.icon)
+                }
+            }
+        } label: {
+            toolbarToolGlyph(.figure)
+        }
+        .accessibilityLabel("Фигуры")
+        .accessibilityValue(tool == .figure ? figure.title : "")
+        .accessibilityHint("Выберите фигуру, затем протяните карандаш по листу")
     }
 
     private func toolbarToolGlyph(_ item: WritingTool) -> some View {
-        Image(systemName: item.icon)
+        Image(systemName: item == .figure && isSelected(item) ? figure.icon : item.icon)
             .font(.system(size: 20, weight: isSelected(item) ? .semibold : .medium))
             .frame(width: 44, height: 44)
             .background(isSelected(item) ? PolyaColors.accent.opacity(0.15) : .clear,
@@ -1546,7 +1638,7 @@ private struct NotebookView: View {
             let selected = tone == .neutral ? neutralInk : !neutralInk && ink == Color(uiColor: tone.uiColor)
             Button { applyContextualInk(tone) } label: {
                 Circle()
-                    .fill(tone == .neutral ? Color.primary : Color(uiColor: tone.uiColor))
+                    .fill(tone == .neutral ? displayedNeutralInk : Color(uiColor: tone.uiColor))
                     .frame(width: 18, height: 18)
                     .padding(4)
                     .overlay {
@@ -1698,8 +1790,8 @@ private struct NotebookView: View {
             }
         }
         .frame(height: 86)
-        .background(.bar)
-        .overlay(alignment: .top) { Divider() }
+        .background(PolyaColors.panel)
+        .overlay(alignment: .top) { Rectangle().fill(PolyaColors.border).frame(height: 1) }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Миниатюры листов")
     }
@@ -1707,17 +1799,27 @@ private struct NotebookView: View {
     private var pageControls: some View {
         Menu {
             Button("Все листы", systemImage: "square.grid.2x2") {
-                if flush() { pageBrowser = true }
+                if flush() { pageBrowser = .pages }
+            }
+            Button("Оглавление", systemImage: "list.bullet.indent") {
+                if flush() { pageBrowser = .outline }
             }
             Button("Добавить лист", systemImage: "plus", action: appendPage)
             if let activePage {
+                Button("Вписать лист", systemImage: "arrow.down.right.and.arrow.up.left") {
+                    pageJump = NotebookScrollRequest(page: activePage, animated: false, fit: true)
+                }
                 let marked = book.bookmarks?.contains(activePage) == true
                 Button(marked ? "Убрать закладку" : "Добавить закладку", systemImage: marked ? "bookmark.fill" : "bookmark") {
                     library.toggleBookmark(book.id, page: activePage)
                 }
+                Button(marked ? "Назвать закладку…" : "Добавить в оглавление…", systemImage: "text.badge.plus") {
+                    bookmarkName = book.bookmarkTitles?[activePage] ?? ""
+                    bookmarkToName = activePage
+                }
                 Button("Дублировать лист", systemImage: "doc.on.doc") {
                     guard flush(), let copy = library.duplicatePage(book.id, page: activePage) else { return }
-                    position = copy
+                    go(to: copy)
                 }
                 Button("Переместить раньше", systemImage: "arrow.up") {
                     guard flush() else { return }
@@ -1732,62 +1834,101 @@ private struct NotebookView: View {
                 }.disabled(book.pages.count == 1)
             }
         } label: {
-            Image(systemName: "doc.on.doc")
-                .font(.subheadline)
-                .frame(width: 44, height: 44)
+            HStack(spacing: 5) {
+                Text("\(pageNumber) / \(book.pages.count)")
+                    .font(.subheadline.monospacedDigit().weight(.medium))
+                Image(systemName: "chevron.down")
+                    .font(.caption2.weight(.semibold))
+            }
+            .padding(.horizontal, 12)
+            .frame(minHeight: 44)
         }
         .accessibilityLabel("Действия с листами, \(pageNumber) из \(book.pages.count)")
     }
 
-    private var pageOverview: some View {
-        NavigationStack {
-            ScrollView {
-                if bookmarksOnly && book.bookmarks?.isEmpty != false {
-                    ContentUnavailableView("Нет закладок", systemImage: "bookmark")
-                } else {
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 128), spacing: 16)], spacing: 16) {
-                        ForEach(Array(book.pages.enumerated()), id: \.element) { index, id in
-                            if !bookmarksOnly || book.bookmarks?.contains(id) == true {
-                                Button {
-                                    go(to: id)
-                                    pageBrowser = false
-                                } label: {
-                                    VStack(spacing: 6) {
-                                        FirstPageCover(library: library, book: book, page: id, dark: dark, visible: true)
-                                            .frame(height: 156)
-                                            .background(PolyaColors.panel, in: .rect(cornerRadius: 12))
-                                            .overlay {
-                                                RoundedRectangle(cornerRadius: 12)
-                                                    .strokeBorder(activePage == id ? PolyaColors.accent : .clear, lineWidth: 2)
-                                            }
-                                        Label("Лист \(index + 1)", systemImage: book.bookmarks?.contains(id) == true ? "bookmark.fill" : "doc")
-                                            .font(.subheadline)
-                                    }
+    @ViewBuilder
+    private func pageOverview(_ mode: PageBrowserMode) -> some View {
+        if mode == .outline {
+            outlineRows
+        } else {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 128), spacing: 16)], spacing: 16) {
+                ForEach(Array(book.pages.enumerated()), id: \.element) { index, id in
+                    Button {
+                        go(to: id)
+                        pageBrowser = nil
+                    } label: {
+                        VStack(spacing: 6) {
+                            FirstPageCover(library: library, book: book, page: id, dark: dark, visible: true)
+                                .frame(height: 156)
+                                .background(PolyaColors.panel, in: .rect(cornerRadius: 12))
+                                .overlay {
+                                    RoundedRectangle(cornerRadius: 12)
+                                        .strokeBorder(activePage == id ? PolyaColors.accent : PolyaColors.border,
+                                                      lineWidth: activePage == id ? 2 : 1)
                                 }
-                                .buttonStyle(.plain)
-                                .accessibilityAddTraits(activePage == id ? .isSelected : [])
-                            }
+                            Label("Лист \(index + 1)", systemImage: book.bookmarks?.contains(id) == true ? "bookmark.fill" : "doc")
+                                .font(.subheadline)
                         }
                     }
-                    .padding(20)
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(activePage == id ? .isSelected : [])
                 }
             }
-            .background(PolyaColors.background)
-            .navigationTitle("Листы")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button(bookmarksOnly ? "Все листы" : "Только закладки",
-                           systemImage: bookmarksOnly ? "bookmark.fill" : "bookmark") { bookmarksOnly.toggle() }
+            .padding(20)
+        }
+    }
+
+    private var outlineRows: some View {
+        VStack(spacing: 8) {
+            if book.bookmarks?.isEmpty != false {
+                ContentUnavailableView("Оглавление пусто", systemImage: "bookmark",
+                                       description: Text("Открой меню листов и выбери «Добавить в оглавление»"))
+            } else {
+                ForEach(Array(book.pages.enumerated()), id: \.element) { index, id in
+                    if book.bookmarks?.contains(id) == true {
+                        Button {
+                            go(to: id)
+                            pageBrowser = nil
+                        } label: {
+                            HStack(spacing: 12) {
+                                Image(systemName: "bookmark.fill")
+                                    .foregroundStyle(PolyaColors.accent)
+                                    .frame(width: 32, height: 32)
+                                    .background(PolyaColors.accent.opacity(0.13), in: .rect(cornerRadius: 9))
+                                    .accessibilityHidden(true)
+                                Text(book.bookmarkTitles?[id] ?? "Лист \(index + 1)")
+                                    .font(.body.weight(.medium))
+                                    .multilineTextAlignment(.leading)
+                                Spacer()
+                                if book.bookmarkTitles?[id] != nil {
+                                    Text("Лист \(index + 1)")
+                                        .font(.subheadline)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Image(systemName: "chevron.forward")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                                    .accessibilityHidden(true)
+                            }
+                            .padding(10)
+                            .frame(minHeight: 52)
+                            .background(PolyaColors.panel, in: .rect(cornerRadius: 13))
+                            .overlay { RoundedRectangle(cornerRadius: 13).strokeBorder(PolyaColors.border).allowsHitTesting(false) }
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(activePage == id ? .isSelected : [])
+                    }
                 }
-                ToolbarItem(placement: .confirmationAction) { Button("Готово") { pageBrowser = false } }
             }
         }
+        .padding(20)
     }
 
     private func go(to id: UUID) {
         guard flush() else { return }
-        withAnimation(editorMotion) { position = id }
+        let index = book.pages.firstIndex(of: id)
+        let animate = index.map { abs($0 - (pageNumber - 1)) <= 1 } ?? false
+        pageJump = NotebookScrollRequest(page: id, animated: animate)
     }
 
     private func flush() -> Bool {
@@ -1935,10 +2076,12 @@ private struct StoredPage: View {
     let id: UUID
     var text = ""
     let tool: WritingTool
+    let figure: DrawingFigure
     let eraserMode: EraserMode
     let dark: Bool
     let style: PaperStyle
     let ink: UIColor
+    let neutralInk: Bool
     let width: CGFloat
     let ruler: Bool
     let straighten: Bool
@@ -1954,8 +2097,9 @@ private struct StoredPage: View {
     var body: some View {
         Group {
             if let drawing {
-                PaperEditor(drawing: drawing, text: text, tool: tool, eraserMode: eraserMode, dark: dark, style: style, ink: ink, width: width, ruler: ruler, straighten: straighten, scratchErase: scratchErase, board: board, backgroundPage: backgroundPage,
-                            toggleTabs: toggleTabs,
+                PaperEditor(drawing: drawing, text: text, tool: tool, figure: figure, eraserMode: eraserMode, dark: dark, style: style, ink: ink, neutralInk: neutralInk, width: width,
+                            ruler: ruler, straighten: straighten, scratchErase: scratchErase, board: board,
+                            backgroundPage: backgroundPage, toggleTabs: toggleTabs,
                             didChange: { newest in
                                 self.drawing = newest
                                 didChange(newest)
@@ -1963,13 +2107,28 @@ private struct StoredPage: View {
             } else if failure {
                 ContentUnavailableView("Лист недоступен", systemImage: "doc.badge.exclamationmark")
             } else {
-                ProgressView()
+                Rectangle()
+                    .fill(Color(uiColor: dark && backgroundPage == nil ? Paper.darkPaper : Paper.lightPaper))
+                    .accessibilityHidden(true)
             }
         }
         .task(id: id) {
             guard drawing == nil else { return }
-            do { drawing = try library.drawing(id).map { try PKDrawing(data: $0) } ?? PKDrawing() }
-            catch { failure = true }
+            let url = library.pageURL(id)
+            let load = Task.detached(priority: .userInitiated) {
+                try Task.checkCancellation()
+                return try Library.readDrawing(at: url).map { try PKDrawing(data: $0) } ?? PKDrawing()
+            }
+            do {
+                let loaded = try await withTaskCancellationHandler {
+                    try await load.value
+                } onCancel: {
+                    load.cancel()
+                }
+                if !Task.isCancelled { drawing = loaded }
+            } catch {
+                if !Task.isCancelled { failure = true }
+            }
         }
     }
 }

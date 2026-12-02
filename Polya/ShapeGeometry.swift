@@ -1,5 +1,125 @@
 import CoreGraphics
 
+enum DrawingFigure: String, CaseIterable {
+    case line, arrow, rectangle, ellipse, triangle
+
+    var title: String {
+        switch self {
+        case .line: "Отрезок"
+        case .arrow: "Стрелка"
+        case .rectangle: "Прямоугольник"
+        case .ellipse: "Овал"
+        case .triangle: "Треугольник"
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .line: "line.diagonal"
+        case .arrow: "arrow.up.right"
+        case .rectangle: "rectangle"
+        case .ellipse: "oval"
+        case .triangle: "triangle"
+        }
+    }
+
+    func outline(from start: CGPoint, to end: CGPoint) -> [CGPoint]? {
+        let dx = end.x - start.x
+        let dy = end.y - start.y
+        let length = hypot(dx, dy)
+        guard length.isFinite, length >= 4 else { return nil }
+
+        switch self {
+        case .line: return [start, end]
+        case .arrow:
+            let ux = dx / length
+            let uy = dy / length
+            let head = min(30, length * 0.3)
+            let base = CGPoint(x: end.x - ux * head, y: end.y - uy * head)
+            let left = CGPoint(x: base.x - uy * head * 0.62, y: base.y + ux * head * 0.62)
+            let right = CGPoint(x: base.x + uy * head * 0.62, y: base.y - ux * head * 0.62)
+            return [start, end, left, end, right]
+        case .rectangle, .ellipse, .triangle:
+            let bounds = pointBounds([start, end])
+            guard bounds.width >= 4, bounds.height >= 4 else { return nil }
+            let upperLeft = CGPoint(x: bounds.minX, y: bounds.minY)
+            let lowerRight = CGPoint(x: bounds.maxX, y: bounds.maxY)
+            let lowerLeft = CGPoint(x: bounds.minX, y: bounds.maxY)
+            switch self {
+            case .rectangle:
+                return [upperLeft, CGPoint(x: bounds.maxX, y: bounds.minY), lowerRight, lowerLeft, upperLeft]
+            case .triangle:
+                let top = CGPoint(x: bounds.midX, y: bounds.minY)
+                return [top, lowerRight, lowerLeft, top]
+            default:
+                return (0...64).map { index in
+                    let angle = CGFloat(index) / 64 * .pi * 2
+                    return CGPoint(x: bounds.midX + bounds.width / 2 * cos(angle),
+                                   y: bounds.midY + bounds.height / 2 * sin(angle))
+                }
+            }
+        }
+    }
+}
+
+struct HeldShapeResize {
+    private let outline: [CGPoint]
+    private let paper: CGRect
+    private let fixedStart: CGPoint?
+    private let center: CGPoint
+    private let referenceRadius: CGFloat
+    private let responseRadius: CGFloat
+    private let scaleLimit: CGFloat
+
+    init(outline: [CGPoint], reference: CGPoint, paper: CGRect, minimumRadius: CGFloat) {
+        self.outline = outline
+        self.paper = paper
+        fixedStart = Self.lineStart(outline)
+        let bounds = pointBounds(outline)
+        center = CGPoint(x: bounds.midX, y: bounds.midY)
+        referenceRadius = hypot(reference.x - center.x, reference.y - center.y)
+        responseRadius = max(minimumRadius, referenceRadius)
+
+        let edges: [(extent: CGFloat, room: CGFloat)] = [
+            (center.x - bounds.minX, center.x - paper.minX),
+            (bounds.maxX - center.x, paper.maxX - center.x),
+            (center.y - bounds.minY, center.y - paper.minY),
+            (bounds.maxY - center.y, paper.maxY - center.y)
+        ]
+        let limits = edges.filter { $0.extent > 0 }.map { $0.room / $0.extent }
+        scaleLimit = max(1, limits.min() ?? 1)
+    }
+
+    func outline(at location: CGPoint) -> [CGPoint] {
+        if let fixedStart {
+            let end = CGPoint(x: min(max(location.x, paper.minX), paper.maxX),
+                              y: min(max(location.y, paper.minY), paper.maxY))
+            return (0...8).map { index in
+                let t = CGFloat(index) / 8
+                return CGPoint(x: fixedStart.x + (end.x - fixedStart.x) * t,
+                               y: fixedStart.y + (end.y - fixedStart.y) * t)
+            }
+        }
+        let radius = hypot(location.x - center.x, location.y - center.y)
+        let scale = min(scaleLimit, max(0.15, 1 + (radius - referenceRadius) / responseRadius))
+        return outline.map { point in
+            CGPoint(x: center.x + (point.x - center.x) * scale,
+                    y: center.y + (point.y - center.y) * scale)
+        }
+    }
+
+    private static func lineStart(_ outline: [CGPoint]) -> CGPoint? {
+        guard let start = outline.first, let end = outline.last else { return nil }
+        let dx = end.x - start.x
+        let dy = end.y - start.y
+        let length = hypot(dx, dy)
+        guard length >= 4, outline.allSatisfy({ point in
+            abs(dx * (point.y - start.y) - dy * (point.x - start.x)) / length < 0.01
+        }) else { return nil }
+        return start
+    }
+}
+
 func pointBounds(_ points: [CGPoint]) -> CGRect {
     guard let first = points.first else { return .null }
     var minX = first.x, maxX = first.x, minY = first.y, maxY = first.y

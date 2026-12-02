@@ -22,6 +22,7 @@ struct Notebook: Codable, Identifiable {
     var pageText: [UUID: String]?
     var recognizedText: [UUID: String]?
     var coverColor: CoverColor?
+    var bookmarkTitles: [UUID: String]?
 
     var board: Bool { isBoard == true }
 }
@@ -184,9 +185,26 @@ final class Library: ObservableObject {
               notebooks[position].pages.contains(page) else { return }
         var next = notebooks
         var marks = next[position].bookmarks ?? []
-        if marks.remove(page) == nil { marks.insert(page) }
+        if marks.remove(page) == nil {
+            marks.insert(page)
+        } else {
+            next[position].bookmarkTitles?.removeValue(forKey: page)
+        }
         next[position].bookmarks = marks
         _ = commit(next)
+    }
+
+    @discardableResult
+    func setBookmarkTitle(_ title: String, book: UUID, page: UUID) -> Bool {
+        let title = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !title.isEmpty, let index = notebooks.firstIndex(where: { $0.id == book }),
+              notebooks[index].pages.contains(page) else { return false }
+        var next = notebooks
+        next[index].bookmarks = (next[index].bookmarks ?? []).union([page])
+        var titles = next[index].bookmarkTitles ?? [:]
+        titles[page] = title
+        next[index].bookmarkTitles = titles
+        return commit(next)
     }
 
     func rename(_ book: UUID, to title: String) {
@@ -246,6 +264,7 @@ final class Library: ObservableObject {
         var next = notebooks
         next[index].pages.removeAll { $0 == page }
         next[index].bookmarks?.remove(page)
+        next[index].bookmarkTitles?.removeValue(forKey: page)
         next[index].pageText?.removeValue(forKey: page)
         next[index].recognizedText?.removeValue(forKey: page)
         next[index].importedPages?.removeValue(forKey: page)
@@ -276,8 +295,12 @@ final class Library: ObservableObject {
     }
 
     func drawing(_ page: UUID) throws -> Data? {
+        try Self.readDrawing(at: pageURL(page))
+    }
+
+    nonisolated static func readDrawing(at url: URL) throws -> Data? {
         do {
-            return try Data(contentsOf: pageURL(page))
+            return try Data(contentsOf: url)
         } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
             return nil
         }
@@ -288,7 +311,7 @@ final class Library: ObservableObject {
         try data.write(to: pageURL(page), options: .atomic)
     }
 
-    private func pageURL(_ page: UUID) -> URL {
+    func pageURL(_ page: UUID) -> URL {
         folder.appendingPathComponent(page.uuidString + ".drawing")
     }
 

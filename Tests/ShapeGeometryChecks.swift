@@ -33,6 +33,46 @@ struct ShapeGeometryChecks {
         precondition(shapeOutline(line)?.allSatisfy { $0.y == 0 } == true)
         let scratch = (0...20).map { CGPoint(x: $0.isMultiple(of: 2) ? 0 : 90, y: $0 * 3) }
         precondition(shapeOutline(scratch) == nil && shapeOutline([.zero]) == nil)
+        let origin = CGPoint(x: 10, y: 20)
+        let end = CGPoint(x: 110, y: 80)
+        let expectedBounds = CGRect(x: 10, y: 20, width: 100, height: 60)
+        for figure in [DrawingFigure.rectangle, .triangle, .ellipse] {
+            let forward = figure.outline(from: origin, to: end)!
+            let backward = figure.outline(from: end, to: origin)!
+            precondition(forward == backward && pointBounds(forward) == expectedBounds)
+            precondition(hypot(forward.first!.x - forward.last!.x, forward.first!.y - forward.last!.y) < 0.001)
+            precondition(figure.outline(from: origin, to: CGPoint(x: origin.x, y: end.y)) == nil)
+        }
+        precondition(DrawingFigure.line.outline(from: end, to: origin) == [end, origin])
+        for (start, finish) in [(origin, end), (end, origin)] {
+            let arrow = DrawingFigure.arrow.outline(from: start, to: finish)!
+            let direction = CGPoint(x: finish.x - start.x, y: finish.y - start.y)
+            precondition(arrow[0] == start && arrow[1] == finish && arrow[3] == finish)
+            for wing in [arrow[2], arrow[4]] {
+                precondition((wing.x - finish.x) * direction.x + (wing.y - finish.y) * direction.y < 0)
+            }
+        }
+        precondition(DrawingFigure.arrow.outline(from: origin, to: origin) == nil)
+        let oval = DrawingFigure.ellipse.outline(from: CGPoint(x: 50, y: 60), to: CGPoint(x: 150, y: 140))!
+        let reference = CGPoint(x: 150, y: 100)
+        let resize = HeldShapeResize(outline: oval, reference: reference,
+                                     paper: CGRect(x: 0, y: 0, width: 200, height: 200),
+                                     minimumRadius: 8)
+        let original = pointBounds(resize.outline(at: reference))
+        let larger = pointBounds(resize.outline(at: CGPoint(x: 175, y: 100)))
+        let smaller = pointBounds(resize.outline(at: CGPoint(x: 125, y: 100)))
+        let capped = pointBounds(resize.outline(at: CGPoint(x: 400, y: 100)))
+        precondition(original.width == 100 && larger.width == 150 && smaller.width == 50)
+        precondition(larger.midX == original.midX && larger.midY == original.midY)
+        precondition(capped.minX == 0 && capped.maxX == 200)
+
+        let lineResize = HeldShapeResize(outline: [.zero, CGPoint(x: 50, y: 0)],
+                                         reference: CGPoint(x: 50, y: 0),
+                                         paper: CGRect(x: -50, y: -50, width: 150, height: 100),
+                                         minimumRadius: 8)
+        let angledLine = lineResize.outline(at: CGPoint(x: 75, y: 30))
+        precondition(angledLine.first == .zero && angledLine.last == CGPoint(x: 75, y: 30))
+        precondition(lineResize.outline(at: CGPoint(x: 160, y: -70)).last == CGPoint(x: 100, y: -50))
         print("Shape geometry checks passed")
     }
 

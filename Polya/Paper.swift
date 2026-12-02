@@ -5,14 +5,17 @@ import SwiftUI
 import Vision
 
 enum Paper {
-    static let lightPaper = UIColor(red: 0.98, green: 0.97, blue: 0.94, alpha: 1)
+    static let lightPaper = UIColor(red: 0.996, green: 0.988, blue: 0.963, alpha: 1)
+    static let darkPaper = UIColor(red: 0.115, green: 0.139, blue: 0.145, alpha: 1)
     static let size = CGSize(width: 768, height: 1024)
     static let boardSize = CGSize(width: 4096, height: 4096)
     static var bounds: CGRect { CGRect(origin: .zero, size: size) }
 
     static func paint(_ context: CGContext, dark: Bool, rect: CGRect = bounds, style: PaperStyle = .grid) {
-        let background = dark ? UIColor(white: 0.11, alpha: 1) : lightPaper
-        let grid = dark ? UIColor(white: 0.26, alpha: 1) : UIColor(white: 0.86, alpha: 1)
+        let background = dark ? darkPaper : lightPaper
+        let grid = dark
+            ? UIColor(red: 0.24, green: 0.29, blue: 0.30, alpha: 1)
+            : UIColor(red: 0.85, green: 0.87, blue: 0.84, alpha: 1)
         context.setFillColor(background.cgColor)
         context.fill(rect)
         let xs = stride(from: Int(rect.minX / 24) * 24, to: Int(rect.maxX), by: 24)
@@ -57,6 +60,16 @@ enum Paper {
                 context.strokePath()
             }
         }
+    }
+
+    static func previewInk(_ ink: UIColor, neutral: Bool, dark: Bool) -> UIColor {
+        let traits = UITraitCollection(userInterfaceStyle: dark ? .dark : .light)
+        let resolved = ink.resolvedColor(with: traits)
+        var white: CGFloat = 0
+        var alpha: CGFloat = 0
+        let isBlack = resolved.getWhite(&white, alpha: &alpha) && white <= 0.01
+        if neutral || isBlack { return (dark ? UIColor.white : .black).withAlphaComponent(isBlack ? alpha : 1) }
+        return resolved
     }
 
     static func textFits(_ text: String) -> Bool {
@@ -136,7 +149,7 @@ enum EraserMode: String, CaseIterable {
 }
 
 enum WritingTool: String, CaseIterable {
-    case pen, highlighter, eraser, lasso, pencil, monoline, line, ruler
+    case pen, highlighter, eraser, lasso, pencil, monoline, line, ruler, figure
 
     var icon: String {
         switch self {
@@ -148,6 +161,7 @@ enum WritingTool: String, CaseIterable {
         case .monoline: "scribble.variable"
         case .line: "line.diagonal"
         case .ruler: "ruler"
+        case .figure: "square.on.circle"
         }
     }
 
@@ -161,6 +175,7 @@ enum WritingTool: String, CaseIterable {
         case .monoline: "Моноширинное перо"
         case .line: "Отрезок"
         case .ruler: "Линейка"
+        case .figure: "Фигуры"
         }
     }
 
@@ -170,7 +185,7 @@ enum WritingTool: String, CaseIterable {
 
     private var inkType: PKInkingTool.InkType? {
         switch self {
-        case .pen, .line: .pen
+        case .pen, .line, .figure: .pen
         case .highlighter: .marker
         case .pencil: .pencil
         case .monoline: .monoline
@@ -271,8 +286,99 @@ private final class StrokeEraserGesture: UIGestureRecognizer {
     }
 }
 
+func figureStroke(outline: [CGPoint], ink: UIColor, width: CGFloat) -> PKStroke {
+    let size = CGSize(width: width, height: width)
+    let fractions: [CGFloat] = [0, 0.03, 0.5, 0.97]
+    var points: [CGPoint] = []
+    for (first, last) in zip(outline, outline.dropFirst()) {
+        let dx = last.x - first.x
+        let dy = last.y - first.y
+        for fraction in fractions {
+            points.append(CGPoint(x: first.x + dx * fraction, y: first.y + dy * fraction))
+        }
+    }
+    points.append(contentsOf: outline.suffix(1))
+    let samples = points.enumerated().map { index, point in
+        PKStrokePoint(location: point, timeOffset: Double(index) / 120, size: size,
+                      opacity: 1, force: 1, azimuth: 0, altitude: .pi / 2)
+    }
+    return PKStroke(ink: PKInk(.pen, color: ink),
+                    path: PKStrokePath(controlPoints: samples, creationDate: .now))
+}
+
+private final class FigureGesture: UIGestureRecognizer {
+    var figure: DrawingFigure = .rectangle
+    var ink: UIColor = .black
+    var previewInk: UIColor = .black
+    var width: CGFloat = 3
+    var didDraw: ((WritingCanvas, PKStroke) -> Void)?
+    private var start = CGPoint.zero
+    private let preview = CAShapeLayer()
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        guard let canvas = view as? WritingCanvas, let touch = touches.first else {
+            state = .failed
+            return
+        }
+        start = touch.preciseLocation(in: canvas)
+        preview.frame = canvas.bounds
+        preview.fillColor = nil
+        preview.strokeColor = previewInk.cgColor
+        preview.lineWidth = width
+        preview.lineCap = .round
+        preview.lineJoin = .round
+        canvas.layer.addSublayer(preview)
+        state = .began
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
+        guard let canvas = view, let touch = touches.first else { return }
+        let outline = points(at: touch, in: canvas)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if let outline, let first = outline.first {
+            let path = CGMutablePath()
+            path.move(to: first)
+            for point in outline.dropFirst() { path.addLine(to: point) }
+            preview.path = path
+        } else {
+            preview.path = nil
+        }
+        CATransaction.commit()
+        state = .changed
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
+        guard let canvas = view as? WritingCanvas, let touch = touches.first else {
+            state = .cancelled
+            return
+        }
+        if let outline = points(at: touch, in: canvas) {
+            didDraw?(canvas, figureStroke(outline: outline, ink: ink, width: width))
+        }
+        state = .ended
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) { state = .cancelled }
+
+    override func reset() {
+        preview.removeFromSuperlayer()
+        preview.path = nil
+        super.reset()
+    }
+
+    private func points(at touch: UITouch, in canvas: UIView) -> [CGPoint]? {
+        let location = touch.preciseLocation(in: canvas)
+        let bounds = canvas.bounds.insetBy(dx: width / 2, dy: width / 2)
+        let end = CGPoint(x: min(max(location.x, bounds.minX), bounds.maxX),
+                          y: min(max(location.y, bounds.minY), bounds.maxY))
+        return figure.outline(from: start, to: end)
+    }
+}
+
 private final class PencilHold: UIGestureRecognizer {
     var tracksShapes = true
+    var previewInk: UIColor = .black
     var didLift: (() -> Void)?
     private(set) var shape: PKStroke?
     private(set) var isTouching = false
@@ -280,7 +386,12 @@ private final class PencilHold: UIGestureRecognizer {
     private var anchor = CGPoint.zero
     private var original = PKDrawing()
     private var hold: Task<Void, Never>?
+    private var resize: HeldShapeResize?
+    private var trail = CGRect.null
+    private var previewRegion = CGRect.null
+    private var previewGeneration = UUID()
     private let preview = UIImageView()
+    private let outlineLayer = CAShapeLayer()
 
     override func canPrevent(_ preventedGestureRecognizer: UIGestureRecognizer) -> Bool { false }
     override func canBePrevented(by preventingGestureRecognizer: UIGestureRecognizer) -> Bool { false }
@@ -295,40 +406,59 @@ private final class PencilHold: UIGestureRecognizer {
         original = canvas.drawing
         anchor = touch.preciseLocation(in: canvas)
         points = [anchor]
+        trail = CGRect(origin: anchor, size: .zero)
         state = .began
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
         guard isTouching, let canvas = view as? WritingCanvas, let touch = touches.first else { return }
-        let zoom = (canvas.superview?.superview as? UIScrollView)?.zoomScale ?? 1
+        let zoom = max(0.01, canvas.convert(CGRect(x: 0, y: 0, width: 1, height: 1), to: canvas.window).width)
         let location = touch.preciseLocation(in: canvas)
-        for sample in event.coalescedTouches(for: touch) ?? [touch] {
-            let point = sample.preciseLocation(in: canvas)
+        let samples = (event.coalescedTouches(for: touch) ?? [touch]).map { $0.preciseLocation(in: canvas) }
+
+        if let resize {
+            trail = trail.union(pointBounds(samples))
+            drawPreview(resize.outline(at: location), on: canvas, zoom: zoom)
+            return
+        }
+
+        for point in samples {
             if let previous = points.last, hypot(point.x - previous.x, point.y - previous.y) * zoom >= 1.5 {
                 points.append(point)
             }
         }
 
-        let movement = hypot(location.x - anchor.x, location.y - anchor.y) * zoom
-        guard movement >= (shape == nil ? 4 : 12) else { return }
+        guard hypot(location.x - anchor.x, location.y - anchor.y) * zoom >= 4 else { return }
         anchor = location
-        clearPreview()
         hold?.cancel()
         hold = Task { @MainActor [weak self, weak canvas] in
             try? await Task.sleep(for: .milliseconds(380))
             guard !Task.isCancelled, let self, let canvas, isTouching else { return }
-            showPreview(on: canvas, zoom: zoom)
+            snapShape(on: canvas, zoom: zoom)
         }
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
+        if let resize, let canvas = view as? WritingCanvas, let touch = touches.first,
+           let tool = canvas.tool as? PKInkingTool {
+            let location = touch.preciseLocation(in: canvas)
+            let outline = resize.outline(at: location)
+            let size = CGSize(width: tool.width, height: tool.width)
+            let points = outline.enumerated().map { index, point in
+                PKStrokePoint(location: point, timeOffset: Double(index) / 120, size: size,
+                              opacity: 1, force: 1, azimuth: 0, altitude: .pi / 2)
+            }
+            shape = PKStroke(ink: PKInk(tool.inkType, color: tool.color),
+                             path: PKStrokePath(controlPoints: points, creationDate: .now))
+        }
         isTouching = false
         hold?.cancel()
         state = .ended
         didLift?()
-        if let image = preview.image {
+        if resize != nil {
+            let generation = previewGeneration
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-                guard let self, preview.image === image else { return }
+                guard let self, previewGeneration == generation else { return }
                 clearPreview()
             }
         }
@@ -351,46 +481,77 @@ private final class PencilHold: UIGestureRecognizer {
     }
 
     func clearPreview() {
-        guard shape != nil else { return }
+        if resize != nil { view?.layer.mask = nil }
+        resize = nil
         shape = nil
+        previewGeneration = UUID()
+        previewRegion = .null
         preview.removeFromSuperview()
         preview.image = nil
-        view?.layer.mask = nil
+        outlineLayer.removeFromSuperlayer()
+        outlineLayer.path = nil
     }
 
-    private func showPreview(on canvas: WritingCanvas, zoom: CGFloat) {
+    private func snapShape(on canvas: WritingCanvas, zoom: CGFloat) {
         guard let sheet = canvas.superview, let tool = canvas.tool as? PKInkingTool,
               let outline = shapeOutline(points) else { return }
-        let ink = PKInk(tool.inkType, color: tool.color)
-        let size = CGSize(width: tool.width, height: tool.width)
-        let path = PKStrokePath(controlPoints: outline.enumerated().map { index, location in
-            PKStrokePoint(location: location, timeOffset: Double(index) / 120, size: size,
-                          opacity: 1, force: 1, azimuth: 0, altitude: .pi / 2)
-        }, creationDate: .now)
-        let stroke = PKStroke(ink: ink, path: path)
-        let trailBounds = pointBounds(points)
-        let region = trailBounds.union(stroke.renderBounds)
-            .insetBy(dx: -tool.width * 3 - 12 / zoom, dy: -tool.width * 3 - 12 / zoom)
-            .intersection(canvas.bounds).integral
-        guard !region.isEmpty else { return }
+        trail = pointBounds(points)
+        resize = HeldShapeResize(outline: outline, reference: anchor,
+                                 paper: canvas.bounds.insetBy(dx: tool.width / 2, dy: tool.width / 2),
+                                 minimumRadius: 8 / zoom)
 
-        // Replace only the preview area so other ink and the paper beneath it stay visible.
-        let drawing = PKDrawing(strokes: original.strokes.filter { $0.renderBounds.intersects(region) } + [stroke])
-        let scale = min(canvas.traitCollection.displayScale * zoom, 2048 / max(region.width, region.height))
-        canvas.traitCollection.performAsCurrent { preview.image = drawing.image(from: region, scale: scale) }
-        preview.frame = canvas.convert(region, to: sheet)
         preview.isUserInteractionEnabled = false
         preview.accessibilityElementsHidden = true
         sheet.addSubview(preview)
+        outlineLayer.fillColor = nil
+        outlineLayer.strokeColor = previewInk.cgColor
+        outlineLayer.lineWidth = tool.width
+        outlineLayer.lineCap = .round
+        outlineLayer.lineJoin = .round
+        outlineLayer.frame = canvas.convert(canvas.bounds, to: sheet)
+        sheet.layer.addSublayer(outlineLayer)
+        drawPreview(outline, on: canvas, zoom: zoom)
+    }
 
-        let mask = CAShapeLayer()
-        mask.frame = canvas.bounds
-        let cutout = UIBezierPath(rect: canvas.bounds)
-        cutout.append(UIBezierPath(rect: region))
-        mask.path = cutout.cgPath
-        mask.fillRule = .evenOdd
-        canvas.layer.mask = mask
-        shape = stroke
+    private func drawPreview(_ outline: [CGPoint], on canvas: WritingCanvas, zoom: CGFloat) {
+        guard let sheet = canvas.superview, let first = outline.first else { return }
+        let padding = outlineLayer.lineWidth * 3 + 12 / zoom
+        let required = trail.union(pointBounds(outline))
+            .insetBy(dx: -padding, dy: -padding).intersection(canvas.bounds)
+        guard !required.isEmpty else { return }
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+
+        // Keep the original ink bitmap until the moving outline needs more room.
+        if !previewRegion.contains(required) {
+            let room = 32 / zoom
+            let region = required.insetBy(dx: -room, dy: -room).integral.intersection(canvas.bounds)
+            previewRegion = region
+            preview.frame = canvas.convert(region, to: sheet)
+            let strokes = original.strokes.filter { $0.renderBounds.intersects(region) }
+            if strokes.isEmpty {
+                preview.image = nil
+            } else {
+                let scale = min(canvas.traitCollection.displayScale * zoom, 2048 / max(region.width, region.height))
+                canvas.traitCollection.performAsCurrent {
+                    preview.image = PKDrawing(strokes: strokes).image(from: region, scale: scale)
+                }
+            }
+            let mask = CAShapeLayer()
+            mask.frame = canvas.bounds
+            let cutout = UIBezierPath(rect: canvas.bounds)
+            cutout.append(UIBezierPath(rect: region))
+            mask.path = cutout.cgPath
+            mask.fillRule = .evenOdd
+            canvas.layer.mask = mask
+        }
+
+        let path = CGMutablePath()
+        path.move(to: first)
+        for point in outline.dropFirst() { path.addLine(to: point) }
+        outlineLayer.path = path
     }
 }
 
@@ -410,6 +571,239 @@ class GridView: UIView {
 
 final class BoardGridView: GridView {
     override class var layerClass: AnyClass { CATiledLayer.self }
+}
+
+struct NotebookScrollRequest: Equatable {
+    let id = UUID()
+    let page: UUID
+    let animated: Bool
+    var fit = false
+}
+
+struct NotebookViewport<Page: View>: UIViewControllerRepresentable {
+    let pages: [UUID]
+    let initialPage: UUID?
+    let request: NotebookScrollRequest?
+    let didShowPage: (UUID) -> Void
+    @ViewBuilder let content: (UUID) -> Page
+
+    func makeUIViewController(context: Context) -> Controller { Controller() }
+
+    func updateUIViewController(_ controller: Controller, context: Context) {
+        controller.update(pages: pages, initialPage: initialPage, request: request,
+                          didShowPage: didShowPage, content: content)
+    }
+
+    final class Controller: UIViewController, UIScrollViewDelegate {
+        private let scroll = UIScrollView()
+        private let paperStack = UIView()
+        private let gutter: CGFloat = 24
+        private var stride: CGFloat { Paper.size.height + gutter }
+        private var pages: [UUID] = []
+        private var mounted: [UUID: UIHostingController<Page>] = [:]
+        private var mountedRange: ClosedRange<Int>?
+        private var content: ((UUID) -> Page)?
+        private var didShowPage: ((UUID) -> Void)?
+        private var visiblePage: UUID?
+        private var viewportSize = CGSize.zero
+        private var initialPage: UUID?
+        private var pendingRequest: NotebookScrollRequest?
+        private var processedRequest: UUID?
+        private var needsRefresh = false
+        private var isLayingOut = false
+
+        override func loadView() {
+            view = scroll
+            scroll.backgroundColor = .clear
+            scroll.delegate = self
+            scroll.contentInsetAdjustmentBehavior = .never
+            scroll.delaysContentTouches = false
+            scroll.maximumZoomScale = 3
+            scroll.panGestureRecognizer.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+            paperStack.backgroundColor = .clear
+            scroll.addSubview(paperStack)
+        }
+
+        func update(pages: [UUID], initialPage: UUID?, request: NotebookScrollRequest?,
+                    didShowPage: @escaping (UUID) -> Void, content: @escaping (UUID) -> Page) {
+            self.content = content
+            self.didShowPage = didShowPage
+            if viewportSize == .zero { self.initialPage = initialPage }
+            if let request, request.id != processedRequest { pendingRequest = request }
+
+            if self.pages != pages {
+                let current = visiblePage
+                let previousIndex = current.flatMap { self.pages.firstIndex(of: $0) }
+                self.pages = pages
+                mountedRange = nil
+                updateStackSize()
+                if pendingRequest == nil, let current, let index = pages.firstIndex(of: current),
+                   index != previousIndex, viewportSize != .zero {
+                    scrollTo(current, animated: false)
+                }
+            }
+
+            needsRefresh = true
+            if !scroll.isDragging && !scroll.isDecelerating && !scroll.isZooming { refreshMountedPages() }
+            if viewportSize != .zero { processRequest() }
+        }
+
+        override func viewDidLayoutSubviews() {
+            super.viewDidLayoutSubviews()
+            let size = scroll.bounds.size
+            guard size.width > 0, size.height > 0, !isLayingOut else { return }
+            let previous = viewportSize
+            guard size != previous else { return }
+
+            isLayingOut = true
+            let fitted = previous == .zero || abs(scroll.zoomScale - scroll.minimumZoomScale) < 0.001
+            let oldScale = scroll.zoomScale
+            let oldCenter = CGPoint(x: (scroll.contentOffset.x + previous.width / 2) / oldScale,
+                                    y: (scroll.contentOffset.y + previous.height / 2) / oldScale)
+            viewportSize = size
+            updateStackSize()
+            scroll.minimumZoomScale = min(1, max(1, size.width) / paperStack.bounds.width,
+                                          max(1, size.height) / stride)
+            scroll.setZoomScale(fitted ? scroll.minimumZoomScale : max(scroll.minimumZoomScale, oldScale), animated: false)
+            centerStack()
+            if previous == .zero {
+                let page = initialPage ?? pages.first
+                initialPage = nil
+                if let page { scrollTo(page, animated: false) }
+            } else {
+                let target = CGPoint(x: oldCenter.x * scroll.zoomScale - size.width / 2,
+                                     y: oldCenter.y * scroll.zoomScale - size.height / 2)
+                scroll.setContentOffset(clamped(target), animated: false)
+            }
+            isLayingOut = false
+            updateVisiblePages()
+            processRequest()
+        }
+
+        func viewForZooming(in scrollView: UIScrollView) -> UIView? { paperStack }
+
+        func scrollViewDidScroll(_ scrollView: UIScrollView) { updateVisiblePages() }
+
+        func scrollViewDidZoom(_ scrollView: UIScrollView) {
+            centerStack()
+            updateVisiblePages()
+        }
+
+        func scrollViewDidEndZooming(_ scrollView: UIScrollView, with view: UIView?, atScale scale: CGFloat) {
+            refreshMountedPages()
+        }
+
+        func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) { refreshMountedPages() }
+
+        func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
+            if !decelerate { refreshMountedPages() }
+        }
+
+        func scrollViewDidEndScrollingAnimation(_ scrollView: UIScrollView) { refreshMountedPages() }
+
+        private func updateStackSize() {
+            let base = CGSize(width: Paper.size.width + gutter, height: stride * CGFloat(max(1, pages.count)))
+            let scaled = CGSize(width: base.width * scroll.zoomScale, height: base.height * scroll.zoomScale)
+            paperStack.bounds = CGRect(origin: .zero, size: base)
+            paperStack.center = CGPoint(x: scaled.width / 2, y: scaled.height / 2)
+            scroll.contentSize = scaled
+            centerStack()
+        }
+
+        private func centerStack() {
+            let x = max(0, (viewportSize.width - scroll.contentSize.width) / 2)
+            let y = max(0, (viewportSize.height - scroll.contentSize.height) / 2)
+            let insets = UIEdgeInsets(top: y, left: x, bottom: y, right: x)
+            if scroll.contentInset != insets { scroll.contentInset = insets }
+        }
+
+        private func processRequest() {
+            guard let request = pendingRequest, pages.contains(request.page) else { return }
+            pendingRequest = nil
+            processedRequest = request.id
+            if request.fit { scroll.setZoomScale(scroll.minimumZoomScale, animated: false) }
+            scrollTo(request.page, animated: request.animated)
+        }
+
+        private func scrollTo(_ page: UUID, animated: Bool) {
+            guard let index = pages.firstIndex(of: page) else { return }
+            let y = CGFloat(index) * stride * scroll.zoomScale
+            let horizontalCenter = (scroll.contentSize.width - viewportSize.width) / 2
+            scroll.setContentOffset(clamped(CGPoint(x: horizontalCenter, y: y)), animated: animated)
+            updateVisiblePages()
+        }
+
+        private func clamped(_ offset: CGPoint) -> CGPoint {
+            CGPoint(x: min(max(-scroll.contentInset.left, offset.x),
+                           max(-scroll.contentInset.left, scroll.contentSize.width - viewportSize.width + scroll.contentInset.right)),
+                    y: min(max(-scroll.contentInset.top, offset.y),
+                           max(-scroll.contentInset.top, scroll.contentSize.height - viewportSize.height + scroll.contentInset.bottom)))
+        }
+
+        private func updateVisiblePages() {
+            guard !isLayingOut, viewportSize != .zero, !pages.isEmpty, let content else { return }
+            let pageHeight = stride * scroll.zoomScale
+            let top = scroll.contentOffset.y
+            let bottom = top + viewportSize.height
+            let first = pageIndex(at: top / pageHeight)
+            let last = pageIndex(at: bottom / pageHeight)
+            let range = max(0, first - 2)...min(pages.count - 1, last + 2)
+            if mountedRange != range {
+                mountedRange = range
+                mountPages(in: range, content: content)
+            }
+
+            let page = pages[pageIndex(at: (top + viewportSize.height / 2) / pageHeight)]
+            if page != visiblePage {
+                visiblePage = page
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.visiblePage == page else { return }
+                    self.didShowPage?(page)
+                }
+            }
+        }
+
+        private func mountPages(in range: ClosedRange<Int>, content: (UUID) -> Page) {
+            let keep = Set(pages[range])
+
+            for page in Array(mounted.keys) where !keep.contains(page) {
+                guard let host = mounted.removeValue(forKey: page) else { continue }
+                host.willMove(toParent: nil)
+                host.view.removeFromSuperview()
+                host.removeFromParent()
+            }
+
+            for index in range {
+                let page = pages[index]
+                let frame = CGRect(x: gutter / 2, y: CGFloat(index) * stride + gutter / 2,
+                                   width: Paper.size.width, height: Paper.size.height)
+                if let host = mounted[page] {
+                    if host.view.frame != frame { host.view.frame = frame }
+                } else {
+                    let host = UIHostingController(rootView: content(page))
+                    host.safeAreaRegions = []
+                    host.view.backgroundColor = .clear
+                    host.view.frame = frame
+                    addChild(host)
+                    paperStack.addSubview(host.view)
+                    host.didMove(toParent: self)
+                    mounted[page] = host
+                }
+            }
+
+        }
+
+        private func pageIndex(at fraction: CGFloat) -> Int {
+            Int(max(0, min(CGFloat(pages.count - 1), floor(fraction))))
+        }
+
+        private func refreshMountedPages() {
+            guard needsRefresh, let content else { return }
+            needsRefresh = false
+            for (page, host) in mounted { host.rootView = content(page) }
+            updateVisiblePages()
+        }
+    }
 }
 
 final class PaperScrollView: UIScrollView, UIScrollViewDelegate {
@@ -434,8 +828,10 @@ final class PaperScrollView: UIScrollView, UIScrollViewDelegate {
         maximumZoomScale = 3
         panGestureRecognizer.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
         if !board {
-            panGestureRecognizer.minimumNumberOfTouches = 2
+            isScrollEnabled = false
+            pinchGestureRecognizer?.isEnabled = false
             showsHorizontalScrollIndicator = false
+            showsVerticalScrollIndicator = false
         }
         delaysContentTouches = false
         contentInsetAdjustmentBehavior = .never
@@ -456,27 +852,26 @@ final class PaperScrollView: UIScrollView, UIScrollViewDelegate {
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        guard bounds.width > 0, bounds.height > 0 else { return }
+        guard board, bounds.width > 0, bounds.height > 0 else { return }
         if bounds.size != previousSize {
-            let padding: CGFloat = board ? 0 : 24
-            let fitted = min(max(1, bounds.width - padding) / paperSize.width,
-                             max(1, bounds.height - padding) / paperSize.height)
-            let fit = board ? fitted : min(1, fitted)
-            let wasFitted = previousSize == .zero || abs(zoomScale - minimumZoomScale) < 0.001
+            let fit = min(bounds.width / paperSize.width, bounds.height / paperSize.height)
             let initial = previousSize == .zero
+            let wasFitted = initial || abs(zoomScale - minimumZoomScale) < 0.001
             previousSize = bounds.size
             maximumZoomScale = max(3, fit)
             minimumZoomScale = fit
-            if board && initial {
+            if initial {
                 zoomScale = max(fit, 0.6)
                 contentOffset = CGPoint(x: max(0, (contentSize.width - bounds.width) / 2),
                                         y: max(0, (contentSize.height - bounds.height) / 2))
-            } else if wasFitted || zoomScale < fit { zoomScale = fit }
+            } else if wasFitted || zoomScale < fit {
+                zoomScale = fit
+            }
         }
         centerPaper()
     }
 
-    func viewForZooming(in scrollView: UIScrollView) -> UIView? { sheet }
+    func viewForZooming(in scrollView: UIScrollView) -> UIView? { board ? sheet : nil }
 
     func scrollViewDidZoom(_ scrollView: UIScrollView) { centerPaper() }
 
@@ -492,10 +887,12 @@ struct PaperEditor: UIViewRepresentable {
     let drawing: PKDrawing
     var text = ""
     let tool: WritingTool
+    let figure: DrawingFigure
     let eraserMode: EraserMode
     let dark: Bool
     let style: PaperStyle
     let ink: UIColor
+    let neutralInk: Bool
     let width: CGFloat
     let ruler: Bool
     let straighten: Bool
@@ -511,6 +908,7 @@ struct PaperEditor: UIViewRepresentable {
         var toggleTabs: (() -> Void)?
         fileprivate let pencilHold = PencilHold(target: nil, action: nil)
         fileprivate let strokeEraser = StrokeEraserGesture(target: nil, action: nil)
+        fileprivate let figureGesture = FigureGesture(target: nil, action: nil)
         var selectedTool: WritingTool?
         var eraserMode: EraserMode?
         var ink: UIColor?
@@ -548,11 +946,11 @@ struct PaperEditor: UIViewRepresentable {
                     if let shape = pencilHold.shape {
                         renderingShape = true
                         replace(canvas, with: Array(older) + [shape])
-                    } else if scratchErase && !ruler && tool != .line && tool != .highlighter,
+                    } else if scratchErase && !ruler && tool != .highlighter,
                        let remaining = last.erasingStrokes(in: older) {
                         replace(canvas, with: remaining, undo: PKDrawing(strokes: Array(older)))
-                    } else if tool == .line || (straighten && tool != .highlighter),
-                              let straight = last.straightened(forced: tool == .line) {
+                    } else if straighten && tool != .highlighter,
+                              let straight = last.straightened() {
                         replace(canvas, with: Array(older) + [straight])
                     }
                 }
@@ -565,6 +963,12 @@ struct PaperEditor: UIViewRepresentable {
                 renderingShape = false
                 pencilHold.clearPreview()
             }
+        }
+
+        fileprivate func addFigure(_ stroke: PKStroke, to canvas: WritingCanvas) {
+            pendingStroke = nil
+            replace(canvas, with: canvas.drawing.strokes + [stroke])
+            didChange(canvas.drawing)
         }
 
         fileprivate func finishHeldShape(on canvas: WritingCanvas) {
@@ -600,6 +1004,13 @@ struct PaperEditor: UIViewRepresentable {
         strokeEraser.isEnabled = false
         strokeEraser.didErase = { [weak coordinator = context.coordinator] in coordinator?.didChange($0) }
         view.canvas.addGestureRecognizer(strokeEraser)
+        let figures = context.coordinator.figureGesture
+        figures.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.pencil.rawValue)]
+        figures.isEnabled = false
+        figures.didDraw = { [weak coordinator = context.coordinator] canvas, stroke in
+            coordinator?.addFigure(stroke, to: canvas)
+        }
+        view.canvas.addGestureRecognizer(figures)
         let hold = context.coordinator.pencilHold
         hold.delegate = context.coordinator
         hold.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.pencil.rawValue)]
@@ -618,18 +1029,28 @@ struct PaperEditor: UIViewRepresentable {
 
     func updateUIView(_ view: PaperScrollView, context: Context) {
         let coordinator = context.coordinator
+        let darkInk = dark && backgroundPage == nil
+        let previewInk = Paper.previewInk(tool.inkColor(ink), neutral: neutralInk && tool != .highlighter, dark: darkInk)
         coordinator.didChange = didChange
         coordinator.toggleTabs = toggleTabs
         coordinator.straighten = straighten
         coordinator.scratchErase = scratchErase
         coordinator.ruler = ruler
-        view.canvas.isRulerActive = ruler
+        if view.canvas.isRulerActive != ruler { view.canvas.isRulerActive = ruler }
         let erasesStrokes = tool == .eraser && eraserMode == .strokes
         if coordinator.strokeEraser.isEnabled != erasesStrokes {
             coordinator.strokeEraser.isEnabled = erasesStrokes
         }
         coordinator.strokeEraser.width = width
-        coordinator.pencilHold.tracksShapes = !ruler && tool.drawsInk && tool != .line && tool != .highlighter
+        let drawsFigure = tool == .figure || tool == .line
+        let shapes = coordinator.figureGesture
+        if shapes.isEnabled != drawsFigure { shapes.isEnabled = drawsFigure }
+        shapes.figure = tool == .line ? .line : figure
+        shapes.ink = ink
+        shapes.previewInk = previewInk
+        shapes.width = width
+        coordinator.pencilHold.previewInk = previewInk
+        coordinator.pencilHold.tracksShapes = !ruler && tool.drawsInk && !drawsFigure && tool != .highlighter
         if coordinator.selectedTool != tool || coordinator.ink != ink || coordinator.width != width || coordinator.eraserMode != eraserMode {
             view.canvas.tool = tool.pencilTool(color: ink, width: width, eraserMode: eraserMode)
             coordinator.selectedTool = tool
@@ -637,11 +1058,14 @@ struct PaperEditor: UIViewRepresentable {
             coordinator.width = width
             coordinator.eraserMode = eraserMode
         }
-        if view.canvas.drawingGestureRecognizer.isEnabled == erasesStrokes {
-            view.canvas.drawingGestureRecognizer.isEnabled = !erasesStrokes
+        let usesPencilKit = !erasesStrokes && !drawsFigure
+        if view.canvas.drawingGestureRecognizer.isEnabled != usesPencilKit {
+            view.canvas.drawingGestureRecognizer.isEnabled = usesPencilKit
         }
-        let darkInk = dark && backgroundPage == nil
-        view.overrideUserInterfaceStyle = darkInk ? .dark : .light
+        let appearance: UIUserInterfaceStyle = darkInk ? .dark : .light
+        if view.overrideUserInterfaceStyle != appearance {
+            view.overrideUserInterfaceStyle = appearance
+        }
         view.grid.dark = darkInk
         view.grid.style = style
         view.grid.text = text
@@ -671,12 +1095,12 @@ extension PKStroke {
         return samples.last == last ? samples : samples + [last]
     }
 
-    func straightened(forced: Bool) -> PKStroke? {
+    func straightened() -> PKStroke? {
         guard mask == nil, let first = path.first, let last = path.last else { return nil }
         let vector = CGPoint(x: last.location.x - first.location.x, y: last.location.y - first.location.y)
         let length = hypot(vector.x, vector.y)
-        guard length >= (forced ? 6 : 65) else { return nil }
-        if !forced && !lineCandidate(path.lazy.map(\.location), from: first.location, along: vector, length: length) {
+        guard length >= 65,
+              lineCandidate(path.lazy.map(\.location), from: first.location, along: vector, length: length) else {
             return nil
         }
 
