@@ -228,8 +228,16 @@ private struct LibraryView: View {
             Shelf(library: library, dark: dark, path: $path)
                 .navigationDestination(for: UUID.self) { id in
                     if let book = library.notebooks.first(where: { $0.id == id }) {
+                        let key = "notes.lastPage." + id.uuidString
                         NotebookView(library: library, book: book, dark: dark, position: Binding(
-                            get: { positions[id] }, set: { positions[id] = $0 }
+                            get: {
+                                let saved = positions[id] ?? UserDefaults.standard.string(forKey: key).flatMap(UUID.init(uuidString:))
+                                return saved.flatMap { book.pages.contains($0) ? $0 : nil }
+                            },
+                            set: { page in
+                                positions[id] = page
+                                UserDefaults.standard.set(page?.uuidString, forKey: key)
+                            }
                         ), tabs: openBooks.compactMap { tab in library.notebooks.first { $0.id == tab } },
                         showLibrary: { _ = path.popLast() },
                         selectTab: { tab in
@@ -237,7 +245,6 @@ private struct LibraryView: View {
                             path[path.count - 1] = tab
                         }, closeTab: { tab in
                             openBooks.removeAll { $0 == tab }
-                            positions[tab] = nil
                             if tab == id { _ = path.popLast() }
                         })
                         .id(id)
@@ -1326,6 +1333,8 @@ private struct NotebookView: View {
     let selectTab: (UUID) -> Void
     let closeTab: (UUID) -> Void
     @State private var writingMode = false
+    @State private var hidesWritingToolbar = false
+    @State private var pageIsZoomed = false
     @State private var pageBrowser: PageBrowserMode?
     @State private var showsPageStrip = false
     @State private var bookmarkToName: UUID?
@@ -1408,16 +1417,13 @@ private struct NotebookView: View {
 
     private var editorScreen: some View {
         VStack(spacing: 0) {
-            VStack(spacing: 0) {
-                if !focusMode && !writingMode {
-                    tabBar.transition(.opacity)
+            if !focusMode && !pageIsZoomed {
+                VStack(spacing: 0) {
+                    if !writingMode { tabBar.transition(.opacity) }
+                    writingToolbar
                 }
-                if !focusMode {
-                    header.transition(.opacity)
-                }
+                .animation(editorMotion, value: writingMode)
             }
-            .animation(editorMotion, value: focusMode)
-            .animation(editorMotion, value: writingMode)
             if !unsaved.isEmpty {
                 Button("Повторить сохранение", systemImage: "exclamationmark.triangle") { _ = flush() }
                     .padding(8)
@@ -1430,7 +1436,12 @@ private struct NotebookView: View {
                     .overlay(alignment: .bottomTrailing) {
                         pageNavigation.padding(8).padding(.bottom, 12)
                     }
-                if showsPageStrip { pageStrip }
+                if showsPageStrip && !focusMode { pageStrip }
+            }
+        }
+        .overlay(alignment: .top) {
+            if pageIsZoomed && !focusMode {
+                writingToolbar.padding(.top, 76)
             }
         }
         .overlay(alignment: .topTrailing) {
@@ -1442,7 +1453,7 @@ private struct NotebookView: View {
                     .labelStyle(.iconOnly)
                     .frame(width: 44, height: 44)
                     .background(.regularMaterial, in: Circle())
-                    .padding(8)
+                    .padding(12)
                     .keyboardShortcut(.cancelAction)
                     .transition(.opacity)
                 }
@@ -1454,10 +1465,11 @@ private struct NotebookView: View {
         }
         .onChange(of: activePage) { _, _ in pencilPalette = nil }
         .toolbar(focusMode ? .hidden : .visible, for: .navigationBar)
+        .toolbarBackground(pageIsZoomed ? .hidden : .automatic, for: .navigationBar)
         .persistentSystemOverlays(.hidden)
         .statusBarHidden(focusMode)
         .background { PolyaColors.desk.ignoresSafeArea() }
-        .ignoresSafeArea(.container, edges: .bottom)
+        .ignoresSafeArea(.container, edges: focusMode || pageIsZoomed ? [.top, .bottom] : .bottom)
         .navigationBarTitleDisplayMode(.inline)
         .navigationBarBackButtonHidden(!unsaved.isEmpty)
         .toolbar {
@@ -1465,9 +1477,15 @@ private struct NotebookView: View {
                 Button("Аудиозаписи", systemImage: audio.recording ? "waveform.circle.fill" : "waveform") {
                     showAudio = true
                 }.labelStyle(.iconOnly)
-                Button("На весь экран", systemImage: "arrow.up.left.and.arrow.down.right") { focusMode = true }
+                Button("На весь экран", systemImage: "arrow.up.left.and.arrow.down.right") {
+                    hidesWritingToolbar = false
+                    focusMode = true
+                }
                 Menu("Действия", systemImage: "ellipsis.circle") {
                     AppearanceMenu()
+                    if hidesWritingToolbar {
+                        Button("Показать инструменты", systemImage: "pencil.tip") { hidesWritingToolbar = false }
+                    }
                     Button(writingMode ? "Показать вкладки" : "Скрыть вкладки", systemImage: "rectangle.on.rectangle") {
                         writingMode.toggle()
                     }
@@ -1575,10 +1593,20 @@ private struct NotebookView: View {
         } message: { Text(exportError ?? "") }
     }
 
+    private var writingToolbar: some View {
+        header
+            // Hiding tools should not move the canvas under the Pencil.
+            .opacity(hidesWritingToolbar ? 0 : 1)
+            .offset(y: hidesWritingToolbar && !reduceMotion ? -8 : 0)
+            .allowsHitTesting(!hidesWritingToolbar)
+            .accessibilityHidden(hidesWritingToolbar)
+            .animation(editorMotion, value: hidesWritingToolbar)
+    }
+
     private var pages: some View {
         NotebookViewport(pages: book.pages, initialPage: position, request: pageJump, didShowPage: { page in
             if position != page { position = page }
-        }, didPullPastEnd: appendPage) { page in
+        }, didPullPastEnd: appendPage, didChangeZoom: { pageIsZoomed = $0 }) { page in
             editor(page)
         }
     }
@@ -1594,7 +1622,17 @@ private struct NotebookView: View {
                    eraserMode: eraserMode, dark: dark, style: style,
                    ink: uiInk, neutralInk: neutralInk, width: toolWidth(tool).wrappedValue,
                    ruler: ruler && id == activePage, straighten: straighten, scratchErase: scratchErase,
-                   board: book.board, backgroundPage: background(id), didChange: { changed in
+                   board: book.board, backgroundPage: background(id), onPencilTouch: {
+            guard !focusMode, !hidesWritingToolbar else { return }
+            paletteTool = nil
+            paletteOpen = false
+            hidesWritingToolbar = true
+        }, onFingerTap: {
+            guard !focusMode else { return }
+            paletteTool = nil
+            paletteOpen = false
+            hidesWritingToolbar.toggle()
+        }, didChange: { changed in
             unsaved[id] = changed
             _ = flush()
         }, registerCanvas: { view in
@@ -2371,6 +2409,8 @@ private struct StoredPage: View {
     let scratchErase: Bool
     let board: Bool
     let backgroundPage: PDFPage?
+    let onPencilTouch: () -> Void
+    let onFingerTap: () -> Void
     let didChange: (PKDrawing) -> Void
     let registerCanvas: (WritingCanvas) -> Void
     @State private var drawing: PKDrawing?
@@ -2381,7 +2421,7 @@ private struct StoredPage: View {
             if let drawing {
                 PaperEditor(drawing: drawing, text: text, tool: tool, figure: figure, eraserMode: eraserMode, dark: dark, style: style, ink: ink, neutralInk: neutralInk, width: width,
                             ruler: ruler, straighten: straighten, scratchErase: scratchErase, board: board,
-                            backgroundPage: backgroundPage,
+                            backgroundPage: backgroundPage, onPencilTouch: onPencilTouch, onFingerTap: onFingerTap,
                             didChange: { newest in
                                 self.drawing = newest
                                 didChange(newest)

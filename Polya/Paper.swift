@@ -439,6 +439,7 @@ private final class FigureGesture: UIGestureRecognizer {
 private final class PencilHold: UIGestureRecognizer {
     var tracksShapes = true
     var previewInk: UIColor = .black
+    var didTouchPencil: (() -> Void)?
     var didLift: (() -> Void)?
     private(set) var shape: PKStroke?
     private(set) var isTouching = false
@@ -457,6 +458,7 @@ private final class PencilHold: UIGestureRecognizer {
     override func canBePrevented(by preventingGestureRecognizer: UIGestureRecognizer) -> Bool { false }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        didTouchPencil?()
         clearPreview()
         guard tracksShapes, let canvas = view as? WritingCanvas, let touch = touches.first else {
             state = .failed
@@ -701,13 +703,14 @@ struct NotebookViewport<Page: View>: UIViewControllerRepresentable {
     let request: NotebookScrollRequest?
     let didShowPage: (UUID) -> Void
     let didPullPastEnd: () -> Void
+    let didChangeZoom: (Bool) -> Void
     @ViewBuilder let content: (UUID) -> Page
 
     func makeUIViewController(context: Context) -> Controller { Controller() }
 
     func updateUIViewController(_ controller: Controller, context: Context) {
         controller.update(pages: pages, initialPage: initialPage, request: request,
-                          didShowPage: didShowPage, didPullPastEnd: didPullPastEnd, content: content)
+                          didShowPage: didShowPage, didPullPastEnd: didPullPastEnd, didChangeZoom: didChangeZoom, content: content)
     }
 
     final class Controller: UIViewController, UIScrollViewDelegate {
@@ -724,6 +727,8 @@ struct NotebookViewport<Page: View>: UIViewControllerRepresentable {
         private var content: ((UUID) -> Page)?
         private var didShowPage: ((UUID) -> Void)?
         private var didPullPastEnd: (() -> Void)?
+        private var didChangeZoom: ((Bool) -> Void)?
+        private var isZoomed = false
         private var visiblePage: UUID?
         private var viewportSize = CGSize.zero
         private var initialPage: UUID?
@@ -776,10 +781,11 @@ struct NotebookViewport<Page: View>: UIViewControllerRepresentable {
 
         func update(pages: [UUID], initialPage: UUID?, request: NotebookScrollRequest?,
                     didShowPage: @escaping (UUID) -> Void, didPullPastEnd: @escaping () -> Void,
-                    content: @escaping (UUID) -> Page) {
+                    didChangeZoom: @escaping (Bool) -> Void, content: @escaping (UUID) -> Page) {
             self.content = content
             self.didShowPage = didShowPage
             self.didPullPastEnd = didPullPastEnd
+            self.didChangeZoom = didChangeZoom
             if viewportSize == .zero { self.initialPage = initialPage }
             if let request, request.id != processedRequest { pendingRequest = request }
 
@@ -814,12 +820,15 @@ struct NotebookViewport<Page: View>: UIViewControllerRepresentable {
                                     y: (scroll.contentOffset.y + previous.height / 2) / oldScale)
             viewportSize = size
             updateStackSize()
-            scroll.minimumZoomScale = min(1, max(1, size.width) / paperStack.bounds.width,
-                                          max(1, size.height) / stride)
+            // Opening space above a zoomed page must not move the pinch's minimum scale.
+            if previous == .zero || (!isZoomed && pinchScale == nil) || size.width != previous.width {
+                scroll.minimumZoomScale = min(1, max(1, size.width) / paperStack.bounds.width,
+                                              max(1, size.height) / stride)
+            }
             scroll.setZoomScale(fitted ? scroll.minimumZoomScale : max(scroll.minimumZoomScale, oldScale), animated: false)
             centerStack()
             if previous == .zero {
-                let page = initialPage ?? pages.first
+                let page = initialPage.flatMap { pages.contains($0) ? $0 : nil } ?? pages.first
                 initialPage = nil
                 if let page { scrollTo(page, animated: false) }
             } else {
@@ -828,6 +837,7 @@ struct NotebookViewport<Page: View>: UIViewControllerRepresentable {
                 scroll.setContentOffset(clamped(target), animated: false)
             }
             isLayingOut = false
+            reportZoom()
             updateVisiblePages()
             processRequest()
         }
@@ -902,6 +912,17 @@ struct NotebookViewport<Page: View>: UIViewControllerRepresentable {
         func scrollViewDidZoom(_ scrollView: UIScrollView) {
             centerStack()
             updateVisiblePages()
+            if !isLayingOut { reportZoom() }
+        }
+
+        private func reportZoom() {
+            let zoomed = scroll.zoomScale > scroll.minimumZoomScale * 1.01
+            guard zoomed != isZoomed else { return }
+            isZoomed = zoomed
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.isZoomed == zoomed else { return }
+                self.didChangeZoom?(zoomed)
+            }
         }
 
         func scrollViewDidEndZooming(_ scrollView: UIScrollView, with view: UIView?, atScale scale: CGFloat) {
@@ -1117,10 +1138,15 @@ struct PaperEditor: UIViewRepresentable {
     let scratchErase: Bool
     var board = false
     var backgroundPage: PDFPage?
+    let onPencilTouch: () -> Void
+    let onFingerTap: () -> Void
     let didChange: (PKDrawing) -> Void
     let registerCanvas: (WritingCanvas) -> Void
 
     final class Coordinator: NSObject, PKCanvasViewDelegate, UIGestureRecognizerDelegate {
+        var onFingerTap: (() -> Void)?
+        @objc func fingerTapped() { onFingerTap?() }
+
         var didChange: (PKDrawing) -> Void
         fileprivate let pencilHold = PencilHold(target: nil, action: nil)
         fileprivate let strokeEraser = StrokeEraserGesture(target: nil, action: nil)
@@ -1216,6 +1242,11 @@ struct PaperEditor: UIViewRepresentable {
             coordinator?.addFigure(stroke, to: canvas)
         }
         view.canvas.addGestureRecognizer(figures)
+        let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.fingerTapped))
+        tap.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+        tap.cancelsTouchesInView = false
+        tap.delegate = context.coordinator
+        view.addGestureRecognizer(tap)
         let hold = context.coordinator.pencilHold
         hold.delegate = context.coordinator
         hold.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.pencil.rawValue)]
@@ -1237,6 +1268,8 @@ struct PaperEditor: UIViewRepresentable {
         let darkInk = dark && backgroundPage == nil
         let previewInk = Paper.previewInk(tool.inkColor(ink), neutral: neutralInk && tool != .highlighter, dark: darkInk)
         coordinator.didChange = didChange
+        coordinator.pencilHold.didTouchPencil = onPencilTouch
+        coordinator.onFingerTap = onFingerTap
         coordinator.straighten = straighten
         coordinator.scratchErase = scratchErase
         coordinator.ruler = ruler
