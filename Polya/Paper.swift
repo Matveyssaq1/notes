@@ -700,18 +700,22 @@ struct NotebookViewport<Page: View>: UIViewControllerRepresentable {
     let initialPage: UUID?
     let request: NotebookScrollRequest?
     let didShowPage: (UUID) -> Void
+    let didPullPastEnd: () -> Void
     @ViewBuilder let content: (UUID) -> Page
 
     func makeUIViewController(context: Context) -> Controller { Controller() }
 
     func updateUIViewController(_ controller: Controller, context: Context) {
         controller.update(pages: pages, initialPage: initialPage, request: request,
-                          didShowPage: didShowPage, content: content)
+                          didShowPage: didShowPage, didPullPastEnd: didPullPastEnd, content: content)
     }
 
     final class Controller: UIViewController, UIScrollViewDelegate {
         private let scroll = UIScrollView()
         private let paperStack = UIView()
+        private let pullIndicator = UIView(frame: CGRect(x: 0, y: 0, width: 28, height: 28))
+        private let pullRing = CAShapeLayer()
+        private let pullThreshold: CGFloat = 64
         private let gutter: CGFloat = 24
         private var stride: CGFloat { Paper.size.height + gutter }
         private var pages: [UUID] = []
@@ -719,6 +723,7 @@ struct NotebookViewport<Page: View>: UIViewControllerRepresentable {
         private var mountedRange: ClosedRange<Int>?
         private var content: ((UUID) -> Page)?
         private var didShowPage: ((UUID) -> Void)?
+        private var didPullPastEnd: (() -> Void)?
         private var visiblePage: UUID?
         private var viewportSize = CGSize.zero
         private var initialPage: UUID?
@@ -738,7 +743,9 @@ struct NotebookViewport<Page: View>: UIViewControllerRepresentable {
             scroll.canCancelContentTouches = true
             scroll.maximumZoomScale = 3
             let fingers = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+            scroll.alwaysBounceVertical = true
             scroll.panGestureRecognizer.allowedTouchTypes = fingers
+            scroll.panGestureRecognizer.addTarget(self, action: #selector(handlePagePull(_:)))
             scroll.pinchGestureRecognizer?.isEnabled = false
             let pinch = NotebookPinchGesture(target: self, action: #selector(zoomNotebook(_:)))
             pinch.requiresExclusiveTouchType = false
@@ -746,12 +753,33 @@ struct NotebookViewport<Page: View>: UIViewControllerRepresentable {
             scroll.addGestureRecognizer(CanvasLongPress())
             paperStack.backgroundColor = .clear
             scroll.addSubview(paperStack)
+
+            let track = CAShapeLayer()
+            let path = UIBezierPath(arcCenter: CGPoint(x: 14, y: 14), radius: 11,
+                                    startAngle: -.pi / 2, endAngle: .pi * 1.5, clockwise: true).cgPath
+            for ring in [track, pullRing] {
+                ring.frame = pullIndicator.bounds
+                ring.path = path
+                ring.fillColor = UIColor.clear.cgColor
+                ring.lineWidth = 3
+                ring.lineCap = .round
+                pullIndicator.layer.addSublayer(ring)
+            }
+            track.strokeColor = UIColor.systemGray.withAlphaComponent(0.35).cgColor
+            pullRing.strokeColor = UIColor.systemBlue.cgColor
+            pullRing.strokeEnd = 0
+            pullIndicator.isHidden = true
+            pullIndicator.isUserInteractionEnabled = false
+            pullIndicator.accessibilityElementsHidden = true
+            scroll.addSubview(pullIndicator)
         }
 
         func update(pages: [UUID], initialPage: UUID?, request: NotebookScrollRequest?,
-                    didShowPage: @escaping (UUID) -> Void, content: @escaping (UUID) -> Page) {
+                    didShowPage: @escaping (UUID) -> Void, didPullPastEnd: @escaping () -> Void,
+                    content: @escaping (UUID) -> Page) {
             self.content = content
             self.didShowPage = didShowPage
+            self.didPullPastEnd = didPullPastEnd
             if viewportSize == .zero { self.initialPage = initialPage }
             if let request, request.id != processedRequest { pendingRequest = request }
 
@@ -831,7 +859,45 @@ struct NotebookViewport<Page: View>: UIViewControllerRepresentable {
 
         func viewForZooming(in scrollView: UIScrollView) -> UIView? { paperStack }
 
-        func scrollViewDidScroll(_ scrollView: UIScrollView) { updateVisiblePages() }
+        func scrollViewDidScroll(_ scrollView: UIScrollView) {
+            updateVisiblePages()
+            let pan = scroll.panGestureRecognizer
+            guard pan.state == .changed, pan.numberOfTouches == 1, pinchScale == nil,
+                  !isLayingOut, !pages.isEmpty else { return }
+            let bottom = clamped(scroll.contentOffset).y
+            let distance = max(0, scroll.contentOffset.y - bottom)
+            pullIndicator.center = CGPoint(x: scroll.bounds.midX,
+                                           y: bottom + viewportSize.height + 16)
+            setPullProgress(min(1, distance / pullThreshold))
+        }
+
+        @objc private func handlePagePull(_ pan: UIPanGestureRecognizer) {
+            switch pan.state {
+            case .ended:
+                let last = pages.last
+                let ready = pullRing.strokeEnd == 1 && pinchScale == nil
+                setPullProgress(0)
+                guard ready, let last else { return }
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.viewIfLoaded?.window != nil, self.pages.last == last else { return }
+                    self.didPullPastEnd?()
+                }
+            case .began, .cancelled, .failed:
+                setPullProgress(0)
+            case .changed:
+                if pan.numberOfTouches != 1 { setPullProgress(0) }
+            default:
+                break
+            }
+        }
+
+        private func setPullProgress(_ progress: CGFloat) {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            pullRing.strokeEnd = progress
+            CATransaction.commit()
+            pullIndicator.isHidden = progress == 0
+        }
 
         func scrollViewDidZoom(_ scrollView: UIScrollView) {
             centerStack()

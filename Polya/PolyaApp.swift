@@ -5,12 +5,12 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 private enum PolyaColors {
-    static let accent = adaptive(light: 0x166359, dark: 0x87DFCD)
-    static let background = adaptive(light: 0xF6F5F1, dark: 0x14191A)
-    static let panel = adaptive(light: 0xFFFDFC, dark: 0x252F30)
-    static let desk = adaptive(light: 0xEEECE7, dark: 0x1A2223)
-    static let shelfTint = adaptive(light: 0xE1EDE8, dark: 0x263939)
-    static let border = adaptive(light: 0xD2DCD8, dark: 0x405052)
+    static let accent = adaptive(light: 0x424242, dark: 0xF2F2F4)
+    static let background = adaptive(light: 0xF9F9F9, dark: 0x000000)
+    static let panel = adaptive(light: 0xF0F0F0, dark: 0x1C1C1E)
+    static let desk = adaptive(light: 0xEBEBEB, dark: 0x111112)
+    static let shelfTint = adaptive(light: 0xF5F5F5, dark: 0x000000)
+    static let border = adaptive(light: 0xDBDBDB, dark: 0x39393B)
 
     static var shelfBackground: some View {
         LinearGradient(colors: [shelfTint, background, background],
@@ -77,7 +77,7 @@ private extension CoverColor {
         case .blue: Color(uiColor: .systemBlue)
         case .red: Color(uiColor: .systemRed)
         case .orange: Color(uiColor: .systemOrange)
-        case .green: Color(uiColor: .systemGreen)
+        case .green: Color(uiColor: .systemGray)
         case .purple: Color(uiColor: .systemPurple)
         case .gray: Color(uiColor: .systemGray)
         }
@@ -299,6 +299,11 @@ private struct Shelf: View {
     let dark: Bool
     @Binding var path: [UUID]
     var folder: NoteFolder?
+    @State private var isSelecting = false
+    @State private var selectedBooks: Set<UUID> = []
+    @State private var targetedFolder: UUID?
+    @State private var confirmsBulkDelete = false
+    @State private var showsCreateMenu = false
     @State private var creation: Creation?
     @State private var pendingDeletion: (id: UUID, title: String, isFolder: Bool)?
     @State private var title = ""
@@ -320,7 +325,7 @@ private struct Shelf: View {
     private var heading: String {
         if let folder { return folder.title }
         if filter != .all { return filter.title }
-        return favoritesOnly ? "Избранное" : "Документы"
+        return favoritesOnly ? "Избранное" : "Библиотека"
     }
 
     private var books: [Notebook] {
@@ -345,60 +350,7 @@ private struct Shelf: View {
     private var showsRail: Bool { folder == nil && horizontalSize == .regular && !showsSearch }
 
     var body: some View {
-        HStack(spacing: 0) {
-            if showsRail && railVisible {
-                rail
-                    .transition(.move(edge: .leading).combined(with: .opacity))
-                Divider()
-            }
-            content
-        }
-        .animation(.smooth(duration: 0.25), value: railVisible)
-        .background { PolyaColors.shelfBackground.ignoresSafeArea() }
-        .navigationTitle(heading)
-        .navigationBarTitleDisplayMode(.large)
-        .toolbar {
-            if showsRail {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button(railVisible ? "Скрыть панель" : "Показать панель", systemImage: "sidebar.left") {
-                        railVisible.toggle()
-                    }
-                }
-            }
-            ToolbarItemGroup(placement: .topBarTrailing) {
-                Menu("Фильтр и сортировка", systemImage: "line.3.horizontal.decrease.circle") {
-                    Picker("Показать", selection: $filter) {
-                        ForEach(LibraryFilter.allCases) { Text($0.title).tag($0) }
-                    }
-                    Picker("Сортировка", selection: $sort) {
-                        ForEach(LibrarySort.allCases) { Text($0.title).tag($0) }
-                    }
-                }
-                .labelStyle(.iconOnly)
-                Menu("Вид", systemImage: layout.symbol) {
-                    Picker("Вид", selection: $layout) {
-                        ForEach(LibraryLayout.allCases) { Label($0.title, systemImage: $0.symbol).tag($0) }
-                    }
-                }
-                .labelStyle(.iconOnly)
-                Menu("Настройки", systemImage: "ellipsis.circle") {
-                    AppearanceMenu()
-                    Button("Настройки Notion", systemImage: "gearshape") { notion = true }
-                }
-                .labelStyle(.iconOnly)
-            }
-            ToolbarItem(placement: .topBarTrailing) {
-                createMenu
-            }
-            ToolbarItem(placement: .topBarTrailing) {
-                Button(showsSearch ? "Закрыть поиск" : "Поиск",
-                       systemImage: showsSearch ? "xmark" : "magnifyingglass") {
-                    showsSearch.toggle()
-                    if !showsSearch { search = "" }
-                }
-                .labelStyle(.iconOnly)
-            }
-        }
+        shelf
         .alert(creation?.rawValue ?? "", isPresented: Binding(
             get: { creation != nil }, set: { if !$0 { creation = nil } }
         ), presenting: creation) { kind in
@@ -427,6 +379,19 @@ private struct Shelf: View {
         } message: { item in
             Text(item.isFolder ? "Содержимое переместится на уровень выше." : "Страницы и аудиозаписи будут удалены без возможности восстановления.")
         }
+        .alert("Удалить выбранное (\(selectedBooks.count))?", isPresented: $confirmsBulkDelete) {
+            Button("Отмена", role: .cancel) {}
+            Button("Удалить", role: .destructive) {
+                if library.deleteBooks(selectedBooks) {
+                    favoritesRaw = favorites.subtracting(selectedBooks.map(\.uuidString)).sorted().joined(separator: ",")
+                    endSelection()
+                }
+            }
+        } message: {
+            Text("Страницы и аудиозаписи будут удалены без возможности восстановления.")
+        }
+        .onChange(of: path) { _, _ in endSelection() }
+        .onChange(of: books.map(\.id)) { _, visible in selectedBooks.formIntersection(visible) }
         .sheet(isPresented: $notion) { NotionSettings() }
         .fileImporter(isPresented: $importing, allowedContentTypes: [.pdf], allowsMultipleSelection: true) { result in
             do {
@@ -446,6 +411,78 @@ private struct Shelf: View {
                     if imported.count == 1 { path.append(last) }
                 }
             } catch { library.error = "Не удалось импортировать PDF: \(error.localizedDescription)" }
+        }
+    }
+
+    private var shelf: some View {
+        HStack(spacing: 0) {
+            if showsRail && railVisible {
+                rail
+                    .transition(.move(edge: .leading).combined(with: .opacity))
+                Divider()
+            }
+            content
+        }
+        .animation(.smooth(duration: 0.25), value: railVisible)
+        .background { PolyaColors.shelfBackground.ignoresSafeArea() }
+        .navigationTitle(heading)
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if isSelecting { selectionBar }
+        }
+        .navigationBarTitleDisplayMode(.large)
+        .toolbar {
+            if showsRail {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button(railVisible ? "Скрыть панель" : "Показать панель", systemImage: "sidebar.left") {
+                        railVisible.toggle()
+                    }
+                }
+            }
+            if isSelecting {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    Button("Удалить", systemImage: "trash", role: .destructive) {
+                        confirmsBulkDelete = true
+                    }
+                    .disabled(selectedBooks.isEmpty)
+                    Button("Готово", action: endSelection)
+                }
+            } else {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    Button("Выбрать", systemImage: "checkmark.circle") { isSelecting = true }
+                        .disabled(books.isEmpty)
+                    Menu("Фильтр и сортировка", systemImage: "line.3.horizontal.decrease.circle") {
+                        Picker("Показать", selection: $filter) {
+                            ForEach(LibraryFilter.allCases) { Text($0.title).tag($0) }
+                        }
+                        Picker("Сортировка", selection: $sort) {
+                            ForEach(LibrarySort.allCases) { Text($0.title).tag($0) }
+                        }
+                    }
+                    .labelStyle(.iconOnly)
+                    Menu("Вид", systemImage: layout.symbol) {
+                        Picker("Вид", selection: $layout) {
+                            ForEach(LibraryLayout.allCases) { Label($0.title, systemImage: $0.symbol).tag($0) }
+                        }
+                    }
+                    .labelStyle(.iconOnly)
+                    Menu("Настройки", systemImage: "ellipsis.circle") {
+                        AppearanceMenu()
+                        Button("Настройки Notion", systemImage: "gearshape") { notion = true }
+                    }
+                    .labelStyle(.iconOnly)
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    createMenu
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button(showsSearch ? "Закрыть поиск" : "Поиск",
+                           systemImage: showsSearch ? "xmark" : "magnifyingglass") {
+                        showsSearch.toggle()
+                        if !showsSearch { search = "" }
+                    }
+                    .labelStyle(.iconOnly)
+                }
+            }
         }
     }
 
@@ -499,7 +536,12 @@ private struct Shelf: View {
 
     private var rail: some View {
         VStack(alignment: .leading, spacing: 9) {
-            railButton("Документы", symbol: "tray.full", favorites: false)
+            Text("Notes")
+                .font(.system(.largeTitle, design: .serif).bold())
+                .padding(.horizontal, 12)
+                .padding(.bottom, 12)
+                .accessibilityAddTraits(.isHeader)
+            railButton("Библиотека", symbol: "tray.full", favorites: false)
             railButton("Избранное", symbol: "star", favorites: true)
             Spacer()
         }
@@ -526,25 +568,83 @@ private struct Shelf: View {
         .accessibilityAddTraits(favoritesOnly == favorites ? .isSelected : [])
     }
 
-    private var createMenu: some View {
-        Menu {
-            ForEach(Creation.allCases) { kind in
-                Button(kind.rawValue, systemImage: kind.symbol) {
-                    title = ""
-                    creation = kind
+    private var selectionBar: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 16) {
+                Text("Выбрано: \(selectedBooks.count)").fontWeight(.semibold)
+                Spacer()
+                selectionControls
+            }
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Выбрано: \(selectedBooks.count)").fontWeight(.semibold)
+                selectionControls
+            }
+        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 8)
+        .background(PolyaColors.panel)
+        .overlay(alignment: .top) { Divider() }
+    }
+
+    private var selectionControls: some View {
+        HStack(spacing: 12) {
+            Button("Выбрать все") { selectedBooks = Set(books.map(\.id)) }
+                .disabled(books.isEmpty || selectedBooks.count == books.count)
+            Button("Снять выбор") { selectedBooks.removeAll() }
+                .disabled(selectedBooks.isEmpty)
+            Spacer(minLength: 0)
+            Menu("Переместить", systemImage: "folder") {
+                Button("В библиотеку") { moveSelection(to: nil) }
+                ForEach(library.folders) { target in
+                    Button(folderPath(target)) { moveSelection(to: target.id) }
                 }
             }
-            Button("Импортировать PDF", systemImage: "doc.badge.plus") { importing = true }
-        } label: {
-            Label("Создать", systemImage: "plus")
-                .labelStyle(.iconOnly)
+            .buttonStyle(.bordered)
+            .disabled(selectedBooks.isEmpty)
+        }
+    }
+
+    private var createMenu: some View {
+        Button("Создать", systemImage: showsCreateMenu ? "xmark" : "plus") {
+            showsCreateMenu.toggle()
+        }
+        .accessibilityValue(showsCreateMenu ? "Меню открыто" : "")
+        .popover(isPresented: $showsCreateMenu) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Создать")
+                    .font(.system(.title2, design: .serif).bold())
+                    .accessibilityAddTraits(.isHeader)
+                ForEach(Creation.allCases) { kind in
+                    Button {
+                        showsCreateMenu = false
+                        title = ""
+                        creation = kind
+                    } label: {
+                        Label(kind.rawValue, systemImage: kind.symbol)
+                            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                            .contentShape(.rect)
+                    }
+                }
+                Button {
+                    showsCreateMenu = false
+                    importing = true
+                } label: {
+                    Label("Импорт PDF", systemImage: "doc.badge.plus")
+                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                        .contentShape(.rect)
+                }
+            }
+            .buttonStyle(.plain)
+            .padding(20)
+            .frame(width: 260)
+            .presentationCompactAdaptation(.popover)
         }
     }
 
     private var cards: some View {
         LazyVGrid(columns: [GridItem(layout == .grid ? .adaptive(minimum: 164) : .flexible(), spacing: 16)],
                   alignment: .leading, spacing: layout == .grid ? 18 : 4) {
-            if layout == .finder, let folder {
+            if (layout == .finder || isSelecting), let folder {
                 Button { _ = path.popLast() } label: {
                     Label("Вверх", systemImage: "arrow.turn.left.up")
                         .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
@@ -552,11 +652,11 @@ private struct Shelf: View {
                         .contentShape(.rect)
                 }
                 .buttonStyle(.plain)
-                .dropDestination(for: String.self) { items, _ in moveItems(items, into: folder.parent) }
+                .modifier(folderDropTarget(id: folder.id, destination: folder.parent))
                 .accessibilityLabel("Вверх, в папку уровнем выше")
             }
             ForEach(folders) { item in
-                shelfItem(item.title, subtitle: "Папка", symbol: "folder.fill", id: item.id, folderTarget: true) {
+                shelfItem(item.title, added: item.created, symbol: "folder.fill", id: item.id, folderTarget: true) {
                     favoriteButton(item.id)
                     Button("Удалить…", systemImage: "trash", role: .destructive) {
                         pendingDeletion = (item.id, item.title, true)
@@ -570,9 +670,13 @@ private struct Shelf: View {
                 }
             }
             ForEach(books) { book in
-                shelfItem(book.title, subtitle: book.board ? "Доска" : "Листов: \(book.pages.count)",
+                shelfItem(book.title, added: book.created,
                           symbol: book.board ? "rectangle.dashed" : "book.closed",
                           id: book.id, book: book) {
+                    Button("Выбрать несколько", systemImage: "checkmark.circle") {
+                        selectedBooks = [book.id]
+                        isSelecting = true
+                    }
                     favoriteButton(book.id)
                     Button("Удалить…", systemImage: "trash", role: .destructive) {
                         pendingDeletion = (book.id, book.title, false)
@@ -594,60 +698,170 @@ private struct Shelf: View {
         }
     }
 
-    private func shelfItem<Actions: View>(_ title: String, subtitle: String, symbol: String,
+    @ViewBuilder
+    private func shelfItem<Actions: View>(_ title: String, added: Date?, symbol: String,
                                           id: UUID, book: Notebook? = nil, folderTarget: Bool = false,
                                           @ViewBuilder actions: () -> Actions) -> some View {
         let menu = actions()
-        return NavigationLink(value: id) {
-            if layout != .grid {
-                HStack(spacing: 14) {
-                    Image(systemName: symbol)
-                        .foregroundStyle(book?.coverColor?.color ?? PolyaColors.accent)
+        let label = shelfLabel(title, added: added, symbol: symbol, id: id, book: book)
+        if isSelecting, book != nil {
+            let selected = selectedBooks.contains(id)
+            let toggle = label.overlay(alignment: layout == .grid ? .topLeading : .trailing) {
+                Button {
+                    if selected { selectedBooks.remove(id) } else { selectedBooks.insert(id) }
+                } label: {
+                    Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                        .font(.title2)
+                        .foregroundStyle(selected ? PolyaColors.accent : .secondary)
                         .frame(width: 44, height: 44)
-                        .background(PolyaColors.panel, in: .rect(cornerRadius: 10))
-                        .accessibilityHidden(true)
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(title).font(.headline)
-                        Text(subtitle).font(.subheadline).foregroundStyle(.secondary)
-                    }
-                    Spacer(minLength: 0)
+                        .background(PolyaColors.panel, in: .circle)
+                        .contentShape(.rect)
                 }
-                .padding(.trailing, 48)
-                .frame(minHeight: 56)
-                .contentShape(.rect)
+                .buttonStyle(.plain)
+                .accessibilityLabel(selected ? "Снять выбор: \(title)" : "Выбрать: \(title)")
+                .accessibilityAddTraits(selected ? .isSelected : [])
+                .padding(4)
+            }
+            if selected, let book {
+                toggle.draggable(selectedDragPayload) {
+                    selectionStack(front: book)
+                }
             } else {
-                card(title, subtitle: subtitle, symbol: symbol, id: id, book: book)
+                toggle
+            }
+        } else if isSelecting, folderTarget {
+            label.modifier(folderDropTarget(id: id, destination: id))
+        } else {
+            NavigationLink(value: id) { label }
+                .buttonStyle(.plain)
+                .contextMenu { menu }
+                .overlay(alignment: .bottomTrailing) {
+                    Menu {
+                        menu
+                    } label: {
+                        Image(systemName: "ellipsis")
+                            .font(.subheadline.weight(.semibold))
+                            .frame(width: 44, height: 44)
+                            .contentShape(.rect)
+                    }
+                    .accessibilityLabel("Действия: \(title)")
+                }
+                .draggable(id.uuidString)
+                .modifier(folderDropTarget(id: id, destination: id, enabled: folderTarget))
+        }
+    }
+
+    @ViewBuilder
+    private func shelfLabel(_ title: String, added: Date?, symbol: String, id: UUID,
+                            book: Notebook?) -> some View {
+
+        if layout != .grid {
+            HStack(spacing: 14) {
+                Group {
+                    if book == nil {
+                        FolderCover().padding(3)
+                    } else {
+                        Image(systemName: symbol)
+                            .foregroundStyle(dark ? PolyaColors.accent : book?.coverColor?.color ?? PolyaColors.accent)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .background(PolyaColors.panel, in: .rect(cornerRadius: 10))
+                    }
+                }
+                .frame(width: 44, height: 44)
+                .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(title).font(.headline)
+                    if let added { Text(added, format: .dateTime.day().month().year()).font(.subheadline).foregroundStyle(.secondary) }
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.trailing, 48)
+            .frame(minHeight: 56)
+            .contentShape(.rect)
+        } else {
+            card(title, added: added, symbol: symbol, id: id, book: book)
+        }
+    }
+
+    private func endSelection() {
+        isSelecting = false
+        selectedBooks.removeAll()
+        targetedFolder = nil
+    }
+
+    private func moveSelection(to folder: UUID?) {
+        if library.moveBooks(selectedBooks, to: folder) { endSelection() }
+    }
+
+    private var selectedDragPayload: String {
+        "notes-selection:" + selectedBooks.map(\.uuidString).sorted().joined(separator: ",")
+    }
+
+    private func selectionStack(front: Notebook) -> some View {
+        let back = books.filter { $0.id != front.id && selectedBooks.contains($0.id) }.prefix(2)
+        return ZStack(alignment: .topTrailing) {
+            ForEach(Array(back.enumerated()), id: \.element.id) { index, book in
+                dragCover(book)
+                    .rotationEffect(.degrees(index == 0 ? -8 : 8))
+                    .offset(x: index == 0 ? -9 : 9, y: -7)
+            }
+            dragCover(front)
+            if selectedBooks.count > 1 {
+                Text(selectedBooks.count, format: .number)
+                    .font(.subheadline.bold().monospacedDigit())
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 8)
+                    .frame(minHeight: 26)
+                    .background(PolyaColors.accent, in: .capsule)
+                    .offset(x: 8, y: -8)
             }
         }
-        .buttonStyle(.plain)
-        .contextMenu { menu }
-        .overlay(alignment: .bottomTrailing) {
-            Menu {
-                menu
-            } label: {
-                Image(systemName: "ellipsis")
-                    .font(.subheadline.weight(.semibold))
-                    .frame(width: 44, height: 44)
-                    .contentShape(.rect)
-            }
-            .accessibilityLabel("Действия: \(title)")
+        .padding(16)
+        .contentShape(.dragPreview, .rect(cornerRadius: 16))
+    }
+
+    private func dragCover(_ book: Notebook) -> some View {
+        VStack(spacing: 8) {
+            Image(systemName: book.board ? "rectangle.dashed" : "book.closed.fill")
+                .font(.title2)
+                .foregroundStyle(dark ? PolyaColors.accent : book.coverColor?.color ?? PolyaColors.accent)
+            Text(book.title)
+                .font(.caption.weight(.semibold))
+                .lineLimit(1)
         }
-        .draggable(id.uuidString)
-        .dropDestination(for: String.self) { items, _ in
-            guard folderTarget else { return false }
-            return moveItems(items, into: id)
+        .padding(.horizontal, 10)
+        .frame(width: 128, height: 96)
+        .background(PolyaColors.panel, in: .rect(cornerRadius: 14))
+        .overlay {
+            RoundedRectangle(cornerRadius: 14).strokeBorder(PolyaColors.border)
+        }
+        .shadow(color: .black.opacity(0.18), radius: 5, y: 3)
+    }
+
+    private func folderDropTarget(id: UUID, destination: UUID?, enabled: Bool = true) -> some ViewModifier {
+        FolderDropTarget(enabled: enabled, highlighted: targetedFolder == id) { items in
+            moveItems(items, into: destination)
+        } isTargeted: { hovering in
+            if hovering { targetedFolder = id }
+            else if targetedFolder == id { targetedFolder = nil }
         }
     }
 
     private func moveItems(_ items: [String], into parent: UUID?) -> Bool {
+        if isSelecting {
+            guard !selectedBooks.isEmpty, items == [selectedDragPayload],
+                  library.moveBooks(selectedBooks, to: parent) else { return false }
+            endSelection()
+            return true
+        }
+
         var moved = false
         for raw in items {
             guard let id = UUID(uuidString: raw), id != parent else { continue }
             if library.folders.contains(where: { $0.id == id }) {
                 moved = library.moveFolder(id, to: parent) || moved
             } else if library.notebooks.contains(where: { $0.id == id }) {
-                library.move(id, to: parent)
-                moved = true
+                moved = library.moveBooks([id], to: parent) || moved
             }
         }
         return moved
@@ -667,37 +881,40 @@ private struct Shelf: View {
         }
     }
 
-    private func card(_ title: String, subtitle: String, symbol: String, id: UUID, book: Notebook?) -> some View {
-        let tint = book?.coverColor?.color ?? PolyaColors.accent
+    private func card(_ title: String, added: Date?, symbol: String, id: UUID, book: Notebook?) -> some View {
+        let tint = dark ? PolyaColors.accent : book?.coverColor?.color ?? PolyaColors.accent
         return VStack(alignment: .leading, spacing: 8) {
-            ZStack {
-                LinearGradient(colors: [tint.opacity(dark ? 0.25 : 0.16), PolyaColors.panel],
-                               startPoint: .topLeading, endPoint: .bottomTrailing)
-                    .overlay(alignment: .center) {
-                        RoundedRectangle(cornerRadius: 15).strokeBorder(PolyaColors.border)
+            Color.clear
+                .aspectRatio(Paper.size.width / Paper.size.height, contentMode: .fit)
+                .overlay(alignment: .bottom) {
+                    if book == nil {
+                        FolderCover()
+                    } else {
+                        ZStack {
+                            PolyaColors.panel
+                            if let book, !book.board, let page = book.pages.first {
+                                FirstPageCover(library: library, book: book, page: page, dark: dark,
+                                               visible: path.last == folder?.id, fullBleed: true)
+                                    .id(dark)
+                            } else {
+                                Image(systemName: symbol)
+                                    .font(.system(size: 36, weight: .medium))
+                                    .foregroundStyle(tint)
+                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                    .accessibilityHidden(true)
+                            }
+                        }
+                        .overlay(alignment: .leading) {
+                            if let cover = book?.coverColor {
+                                Rectangle().fill(dark ? Color.secondary : cover.color).frame(width: 6)
+                                    .accessibilityHidden(true)
+                            }
+                        }
+                        .clipShape(.rect(cornerRadius: 8))
+                        .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(PolyaColors.border).allowsHitTesting(false) }
+                        .shadow(color: .black.opacity(0.09), radius: 4, y: 2)
                     }
-                if let book, !book.board, let page = book.pages.first {
-                    FirstPageCover(library: library, book: book, page: page, dark: dark,
-                                   visible: path.last == folder?.id)
-                        .id(dark)
-                } else {
-                    Image(systemName: symbol)
-                        .font(.system(size: 36, weight: .medium))
-                        .foregroundStyle(tint)
-                        .frame(width: 72, height: 72)
-                        .background(PolyaColors.panel.opacity(0.78), in: .rect(cornerRadius: 20))
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .accessibilityHidden(true)
                 }
-            }
-            .frame(height: 168)
-            .overlay(alignment: .leading) {
-                if let cover = book?.coverColor {
-                    Capsule().fill(cover.color).frame(width: 4, height: 30).padding(.leading, 8)
-                        .accessibilityHidden(true)
-                }
-            }
-            .clipShape(.rect(cornerRadius: 15))
             .overlay(alignment: .topTrailing) {
                 if favorites.contains(id.uuidString) {
                     Image(systemName: "star.fill")
@@ -711,17 +928,80 @@ private struct Shelf: View {
             }
             VStack(alignment: .leading, spacing: 3) {
                 Text(title).font(.headline.weight(.semibold)).lineLimit(2, reservesSpace: true)
-                Text(subtitle).font(.caption).foregroundStyle(.secondary)
+                if let added { Text(added, format: .dateTime.day().month().year()).font(.caption).foregroundStyle(.secondary) }
             }
             .frame(maxWidth: .infinity, minHeight: 43, alignment: .leading)
             .padding(.leading, 5)
             .padding(.trailing, 36)
         }
-        .padding(8)
-        .background(PolyaColors.panel, in: .rect(cornerRadius: 21))
-        .overlay { RoundedRectangle(cornerRadius: 21).strokeBorder(PolyaColors.border) }
-        .shadow(color: .black.opacity(dark ? 0.17 : 0.055), radius: 8, y: 4)
         .contentShape(.rect)
+    }
+}
+
+private struct FolderCover: View {
+    var body: some View {
+        Color.clear
+            .aspectRatio(1.24, contentMode: .fit)
+            .overlay {
+                GeometryReader { proxy in
+                    let width = proxy.size.width
+                    let height = proxy.size.height
+                    let radius = width * 0.075
+
+                    ZStack(alignment: .topLeading) {
+                        RoundedRectangle(cornerRadius: radius)
+                            .fill(Color(red: 0.26, green: 0.65, blue: 0.80))
+                            .frame(width: width * 0.39, height: height * 0.34)
+                        RoundedRectangle(cornerRadius: radius)
+                            .fill(Color(red: 0.28, green: 0.68, blue: 0.82))
+                            .frame(height: height * 0.88)
+                            .offset(y: height * 0.08)
+                        RoundedRectangle(cornerRadius: radius * 0.7)
+                            .fill(Color(red: 0.92, green: 0.98, blue: 1))
+                            .frame(width: width * 0.92, height: height * 0.25)
+                            .offset(x: width * 0.04, y: height * 0.13)
+                        RoundedRectangle(cornerRadius: radius)
+                            .fill(.linearGradient(colors: [
+                                Color(red: 0.47, green: 0.81, blue: 0.91),
+                                Color(red: 0.25, green: 0.65, blue: 0.80)
+                            ], startPoint: .top, endPoint: .bottom))
+                            .frame(height: height * 0.82)
+                            .offset(y: height * 0.18)
+                    }
+                }
+            }
+            .shadow(color: .black.opacity(0.18), radius: 3, y: 2)
+            .accessibilityHidden(true)
+    }
+}
+
+private struct FolderDropTarget: ViewModifier {
+    let enabled: Bool
+    let highlighted: Bool
+    let drop: ([String]) -> Bool
+    let isTargeted: (Bool) -> Void
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if enabled {
+            content
+                .overlay {
+                    RoundedRectangle(cornerRadius: 14)
+                        .fill(PolyaColors.accent.opacity(highlighted ? 0.14 : 0))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 14)
+                                .strokeBorder(PolyaColors.accent.opacity(highlighted ? 1 : 0), lineWidth: 2)
+                        }
+                        .allowsHitTesting(false)
+                }
+                .dropDestination(for: String.self) { items, _ in
+                    drop(items)
+                } isTargeted: { hovering in
+                    isTargeted(hovering)
+                }
+        } else {
+            content
+        }
     }
 }
 
@@ -731,6 +1011,7 @@ private struct FirstPageCover: View {
     let page: UUID
     let dark: Bool
     let visible: Bool
+    var fullBleed = false
     @State private var preview: UIImage?
 
     var body: some View {
@@ -740,9 +1021,9 @@ private struct FirstPageCover: View {
                     Image(uiImage: preview)
                         .resizable()
                         .scaledToFit()
-                        .clipShape(.rect(cornerRadius: 4))
-                        .shadow(color: .black.opacity(0.18), radius: 4, y: 2)
-                        .padding(9)
+                        .clipShape(.rect(cornerRadius: fullBleed ? 0 : 4))
+                        .shadow(color: .black.opacity(fullBleed ? 0 : 0.18), radius: 4, y: 2)
+                        .padding(fullBleed ? 0 : 9)
                 }
             }
             .accessibilityHidden(true)
@@ -1297,7 +1578,7 @@ private struct NotebookView: View {
     private var pages: some View {
         NotebookViewport(pages: book.pages, initialPage: position, request: pageJump, didShowPage: { page in
             if position != page { position = page }
-        }) { page in
+        }, didPullPastEnd: appendPage) { page in
             editor(page)
         }
     }

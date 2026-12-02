@@ -31,6 +31,7 @@ struct NoteFolder: Codable, Identifiable {
     var id = UUID()
     var title: String
     var parent: UUID?
+    var created: Date?
 }
 
 @MainActor
@@ -82,17 +83,24 @@ final class Library: ObservableObject {
     }
 
     func delete(_ id: UUID) -> Bool {
-        guard let book = notebooks.first(where: { $0.id == id }),
-              commit(notebooks.filter { $0.id != id }) else { return false }
+        deleteBooks([id])
+    }
 
-        let audio = folder.appendingPathComponent(id.uuidString + "-audio", isDirectory: true)
-        for file in book.pages.map(pageURL) + [importedPDFURL(id), audio] {
-            do {
-                try FileManager.default.removeItem(at: file)
-            } catch let failure as CocoaError where failure.code == .fileNoSuchFile || failure.code == .fileReadNoSuchFile {
-                continue
-            } catch {
-                self.error = "Запись удалена из библиотеки. Не удалось очистить все её файлы: \(error.localizedDescription)"
+    @discardableResult
+    func deleteBooks(_ ids: Set<UUID>) -> Bool {
+        let removed = notebooks.filter { ids.contains($0.id) }
+        guard !removed.isEmpty, commit(notebooks.filter { !ids.contains($0.id) }) else { return false }
+
+        for book in removed {
+            let audio = folder.appendingPathComponent(book.id.uuidString + "-audio", isDirectory: true)
+            for file in book.pages.map(pageURL) + [importedPDFURL(book.id), audio] {
+                do {
+                    try FileManager.default.removeItem(at: file)
+                } catch let failure as CocoaError where failure.code == .fileNoSuchFile || failure.code == .fileReadNoSuchFile {
+                    continue
+                } catch {
+                    self.error = "Не удалось очистить все файлы после удаления: \(error.localizedDescription)"
+                }
             }
         }
         return true
@@ -118,7 +126,7 @@ final class Library: ObservableObject {
     func createFolder(_ title: String, parent: UUID?) {
         let title = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !title.isEmpty else { return }
-        _ = commitFolders([NoteFolder(title: title, parent: parent)] + folders)
+        _ = commitFolders([NoteFolder(title: title, parent: parent, created: Date())] + folders)
     }
 
     func moveFolder(_ id: UUID, to parent: UUID?) -> Bool {
@@ -174,10 +182,17 @@ final class Library: ObservableObject {
     }
 
     func move(_ book: UUID, to folder: UUID?) {
-        guard let position = notebooks.firstIndex(where: { $0.id == book }) else { return }
+        moveBooks([book], to: folder)
+    }
+
+    @discardableResult
+    func moveBooks(_ ids: Set<UUID>, to folder: UUID?) -> Bool {
+        if let folder, !folders.contains(where: { $0.id == folder }) { return false }
         var next = notebooks
-        next[position].folderID = folder
-        _ = commit(next)
+        for index in next.indices where ids.contains(next[index].id) {
+            next[index].folderID = folder
+        }
+        return commit(next)
     }
 
     func toggleBookmark(_ book: UUID, page: UUID) {
