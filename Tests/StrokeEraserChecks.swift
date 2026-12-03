@@ -27,7 +27,15 @@ struct StrokeEraserChecks {
         let masked = PKStroke(ink: ink, path: path, mask: visible)
         precondition(!hit(masked, [CGPoint(x: 50, y: 20)], width: 8))
         precondition(hit(masked, [CGPoint(x: 25, y: 20)], width: 8))
-        print("Stroke eraser checks passed")
+        let rotation = CGAffineTransform(rotationAngle: .pi / 2)
+        let rotated = translated.applyingPageTransform(rotation)
+        precondition(rotated.randomSeed == translated.randomSeed)
+        precondition(hit(rotated, [CGPoint(x: -80, y: 152)], width: 4))
+        precondition(!hit(rotated, [CGPoint(x: 152, y: 80)], width: 4))
+        let rotatedMasked = masked.applyingPageTransform(rotation)
+        precondition(!hit(rotatedMasked, [CGPoint(x: -20, y: 50)], width: 8))
+        precondition(hit(rotatedMasked, [CGPoint(x: -20, y: 25)], width: 8))
+        print("Stroke hit-testing and transform checks passed")
     }
 
     static func hit(_ stroke: PKStroke, _ points: [CGPoint], width: CGFloat) -> Bool {

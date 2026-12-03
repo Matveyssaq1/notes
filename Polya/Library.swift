@@ -237,6 +237,16 @@ final class Library: ObservableObject {
         return commit(next) ? next[position].pages.count - 1 : nil
     }
 
+    func insertPage(_ book: UUID, relativeTo page: UUID, after: Bool) -> UUID? {
+        guard let index = notebooks.firstIndex(where: { $0.id == book }),
+              !notebooks[index].board,
+              let anchor = notebooks[index].pages.firstIndex(of: page) else { return nil }
+        let inserted = UUID()
+        var next = notebooks
+        next[index].pages.insert(inserted, at: anchor + (after ? 1 : 0))
+        return commit(next) ? inserted : nil
+    }
+
     func duplicatePage(_ book: UUID, page: UUID) -> UUID? {
         guard let index = notebooks.firstIndex(where: { $0.id == book }),
               !notebooks[index].board,
@@ -263,13 +273,29 @@ final class Library: ObservableObject {
     }
 
     func movePage(_ book: UUID, page: UUID, by offset: Int) {
-        guard let index = notebooks.firstIndex(where: { $0.id == book }),
+        guard offset == -1 || offset == 1,
+              let pages = notebooks.first(where: { $0.id == book })?.pages,
+              let source = pages.firstIndex(of: page),
+              pages.indices.contains(source + offset) else { return }
+        movePage(book, page: page, relativeTo: pages[source + offset], after: offset > 0)
+    }
+
+    @discardableResult
+    func movePage(_ book: UUID, page: UUID, relativeTo target: UUID, after: Bool) -> Bool {
+        guard page != target,
+              let index = notebooks.firstIndex(where: { $0.id == book }),
+              !notebooks[index].board,
               let source = notebooks[index].pages.firstIndex(of: page),
-              offset == -1 || offset == 1,
-              notebooks[index].pages.indices.contains(source + offset) else { return }
+              let destination = notebooks[index].pages.firstIndex(of: target) else { return false }
+
+        // Calculate the insertion slot in the remaining pages, after removal shifts
+        // all later indices. Files and per-page metadata use UUIDs, not these slots.
+        let insertion = destination + (after ? 1 : 0) - (source < destination ? 1 : 0)
+        guard insertion != source else { return false }
         var next = notebooks
-        next[index].pages.swapAt(source, source + offset)
-        _ = commit(next)
+        next[index].pages.remove(at: source)
+        next[index].pages.insert(page, at: insertion)
+        return commit(next)
     }
 
     func deletePage(_ book: UUID, page: UUID) -> Bool {

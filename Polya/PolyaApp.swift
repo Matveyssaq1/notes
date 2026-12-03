@@ -290,6 +290,7 @@ private extension Library {
 }
 
 private struct Shelf: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private enum Creation: String, CaseIterable, Identifiable {
         case notebook = "Тетрадь", board = "Доска", folder = "Папка"
         var id: Self { self }
@@ -430,7 +431,7 @@ private struct Shelf: View {
             }
             content
         }
-        .animation(.smooth(duration: 0.25), value: railVisible)
+        .animation(reduceMotion ? nil : .smooth(duration: 0.36), value: showsRail && railVisible)
         .background { PolyaColors.shelfBackground.ignoresSafeArea() }
         .navigationTitle(heading)
         .safeAreaInset(edge: .bottom, spacing: 0) {
@@ -1336,7 +1337,12 @@ private struct NotebookView: View {
     @State private var hidesWritingToolbar = false
     @State private var pageIsZoomed = false
     @State private var pageBrowser: PageBrowserMode?
-    @State private var showsPageStrip = false
+    @State private var showsPageSidebar = false
+    @GestureState private var pageReordering = false
+    @State private var pageDropTarget: UUID?
+    @State private var pageDropAfter = false
+    @State private var pageThumbnailFrames: [UUID: CGRect] = [:]
+    private static let pageRailSpace = "page-sidebar-reorder"
     @State private var bookmarkToName: UUID?
     @State private var bookmarkName = ""
     @State private var pageJump: NotebookScrollRequest?
@@ -1355,6 +1361,7 @@ private struct NotebookView: View {
     @State private var lastInkTool = WritingTool.pen
     @State private var paletteOpen = false
     @State private var pencilPalette: UnitPoint?
+    @State private var lastPencilPaletteAnchor = UnitPoint.center
     @State private var squeezeAnchor: UnitPoint?
     @State private var paletteTool: WritingTool?
     @State private var toolsOpen = false
@@ -1380,7 +1387,10 @@ private struct NotebookView: View {
     }
 
     private var style: PaperStyle { book.paperStyle ?? (book.board ? .dots : .grid) }
-    private var editorMotion: Animation? { reduceMotion ? nil : .smooth(duration: 0.24) }
+    private var editorMotion: Animation? { reduceMotion ? nil : .smooth(duration: 0.32) }
+    private var pageSidebarTransition: AnyTransition {
+        reduceMotion ? .identity : .opacity.combined(with: .offset(x: -12))
+    }
     private var activePage: UUID? { position ?? book.pages.first }
     private var pageNumber: Int { activePage.flatMap { book.pages.firstIndex(of: $0) }.map { $0 + 1 } ?? 1 }
     private var savedWidths: [String: CGFloat] { (try? JSONDecoder().decode([String: CGFloat].self, from: writingWidths)) ?? [:] }
@@ -1417,13 +1427,17 @@ private struct NotebookView: View {
 
     private var editorScreen: some View {
         VStack(spacing: 0) {
-            if !focusMode && !pageIsZoomed {
-                VStack(spacing: 0) {
-                    if !writingMode { tabBar.transition(.opacity) }
-                    writingToolbar
+            Group {
+                if !focusMode && !pageIsZoomed {
+                    VStack(spacing: 0) {
+                        if !writingMode { tabBar.transition(.opacity) }
+                        writingToolbar
+                    }
+                    .transition(.opacity)
+                    .animation(editorMotion, value: writingMode)
                 }
-                .animation(editorMotion, value: writingMode)
             }
+            .animation(editorMotion, value: focusMode)
             if !unsaved.isEmpty {
                 Button("Повторить сохранение", systemImage: "exclamationmark.triangle") { _ = flush() }
                     .padding(8)
@@ -1432,11 +1446,24 @@ private struct NotebookView: View {
                 editor(id)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                pages
-                    .overlay(alignment: .bottomTrailing) {
-                        pageNavigation.padding(8).padding(.bottom, 12)
+                GeometryReader { geometry in
+                    let sidebarVisible = showsPageSidebar && !focusMode
+                    let width = geometry.size.width
+                    let sidebarWidth = min(320, max(148, width * 0.275), width * 0.46)
+                    HStack(spacing: 0) {
+                        if sidebarVisible {
+                            pageSidebar
+                                .frame(width: sidebarWidth)
+                                .transition(pageSidebarTransition)
+                        }
+                        pages
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .overlay(alignment: .bottomTrailing) {
+                                pageNavigation.padding(8).padding(.bottom, 12)
+                            }
                     }
-                if showsPageStrip && !focusMode { pageStrip }
+                    .animation(editorMotion, value: sidebarVisible)
+                }
             }
         }
         .overlay(alignment: .top) {
@@ -1461,7 +1488,7 @@ private struct NotebookView: View {
             .animation(editorMotion, value: focusMode)
         }
         .overlay {
-            if let pencilPalette { contextualToolbar(at: pencilPalette) }
+            contextualToolbar(at: lastPencilPaletteAnchor, isVisible: pencilPalette != nil)
         }
         .onChange(of: activePage) { _, _ in pencilPalette = nil }
         .toolbar(focusMode ? .hidden : .visible, for: .navigationBar)
@@ -1473,6 +1500,11 @@ private struct NotebookView: View {
         .navigationBarTitleDisplayMode(.inline)
         .navigationBarBackButtonHidden(!unsaved.isEmpty)
         .toolbar {
+            if !book.board {
+                ToolbarItem(placement: .topBarLeading) {
+                    pageSidebarToggle
+                }
+            }
             ToolbarItemGroup(placement: .topBarTrailing) {
                 Button("Аудиозаписи", systemImage: audio.recording ? "waveform.circle.fill" : "waveform") {
                     showAudio = true
@@ -1546,10 +1578,12 @@ private struct NotebookView: View {
             get: { pageToDelete != nil }, set: { if !$0 { pageToDelete = nil } }
         ), titleVisibility: .visible) {
             Button("Удалить лист", role: .destructive) {
-                guard let id = pageToDelete, flush() else { return }
-                let remaining = book.pages.filter { $0 != id }
-                if library.deletePage(book.id, page: id), let next = remaining.first {
-                    go(to: next)
+                guard let id = pageToDelete, let index = book.pages.firstIndex(of: id),
+                      book.pages.count > 1, flush() else { return }
+                let current = activePage
+                let neighbor = index + 1 < book.pages.count ? book.pages[index + 1] : book.pages[index - 1]
+                if library.deletePage(book.id, page: id), current == id {
+                    pageJump = NotebookScrollRequest(page: neighbor, animated: false)
                 }
                 pageToDelete = nil
             }
@@ -1623,11 +1657,16 @@ private struct NotebookView: View {
                    ink: uiInk, neutralInk: neutralInk, width: toolWidth(tool).wrappedValue,
                    ruler: ruler && id == activePage, straighten: straighten, scratchErase: scratchErase,
                    board: book.board, backgroundPage: background(id), onPencilTouch: {
-            guard !focusMode, !hidesWritingToolbar else { return }
+            pencilPalette = nil
             paletteTool = nil
             paletteOpen = false
+            guard !focusMode, !hidesWritingToolbar else { return }
             hidesWritingToolbar = true
         }, onFingerTap: {
+            if pencilPalette != nil {
+                pencilPalette = nil
+                return
+            }
             guard !focusMode else { return }
             paletteTool = nil
             paletteOpen = false
@@ -1872,7 +1911,7 @@ private struct NotebookView: View {
         }
     }
 
-    private func contextualToolbar(at anchor: UnitPoint) -> some View {
+    private func contextualToolbar(at anchor: UnitPoint, isVisible: Bool) -> some View {
         GeometryReader { proxy in
             let width = min(350, max(0, proxy.size.width - 16))
             let height: CGFloat = 108
@@ -1881,32 +1920,35 @@ private struct NotebookView: View {
             let centerX = min(max(x, width / 2 + 8), proxy.size.width - width / 2 - 8)
             let desiredY = y > height + 22 ? y - height / 2 - 14 : y + height / 2 + 14
             let centerY = min(max(desiredY, height / 2 + 8), proxy.size.height - height / 2 - 8)
-            ZStack {
-                Color.clear.contentShape(Rectangle()).onTapGesture { pencilPalette = nil }
-                    .accessibilityHidden(true)
-                VStack(spacing: 0) {
-                    ViewThatFits(in: .horizontal) {
-                        HStack(spacing: 2) { contextualTools }
-                        ScrollView(.horizontal) { HStack(spacing: 2) { contextualTools } }.scrollIndicators(.hidden)
-                    }
-                    Divider().padding(.horizontal, 6)
-                    ViewThatFits(in: .horizontal) {
-                        HStack(spacing: 0) { contextualSettings }
-                        ScrollView(.horizontal) { HStack(spacing: 0) { contextualSettings } }.scrollIndicators(.hidden)
-                    }
+            // Only the palette itself is hit-testable; the next Pencil contact on
+            // the canvas dismisses it without losing a stroke, lasso or rotation.
+            VStack(spacing: 0) {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 2) { contextualTools }
+                    ScrollView(.horizontal) { HStack(spacing: 2) { contextualTools } }.scrollIndicators(.hidden)
                 }
-                .padding(.horizontal, 8)
-                .frame(width: width, height: height)
-                .background(PolyaColors.panel, in: .rect(cornerRadius: 24))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 24)
-                        .strokeBorder(PolyaColors.border)
-                        .allowsHitTesting(false)
+                Divider().padding(.horizontal, 6)
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 0) { contextualSettings }
+                    ScrollView(.horizontal) { HStack(spacing: 0) { contextualSettings } }.scrollIndicators(.hidden)
                 }
-                .shadow(color: .black.opacity(dark ? 0.42 : 0.20), radius: 14, y: 5)
-                .position(x: centerX, y: centerY)
-                .accessibilityAction(.escape) { pencilPalette = nil }
             }
+            .padding(.horizontal, 8)
+            .frame(width: width, height: height)
+            .background(PolyaColors.panel, in: .rect(cornerRadius: 24))
+            .overlay {
+                RoundedRectangle(cornerRadius: 24)
+                    .strokeBorder(PolyaColors.border)
+                    .allowsHitTesting(false)
+            }
+            .shadow(color: .black.opacity(dark ? 0.42 : 0.20), radius: 14, y: 5)
+            .opacity(isVisible ? 1 : 0)
+            .offset(y: isVisible || reduceMotion ? 0 : (desiredY < y ? 6 : -6))
+            .animation(editorMotion, value: isVisible)
+            .allowsHitTesting(isVisible)
+            .accessibilityHidden(!isVisible)
+            .position(x: centerX, y: centerY)
+            .accessibilityAction(.escape) { pencilPalette = nil }
         }
     }
 
@@ -2031,6 +2073,7 @@ private struct NotebookView: View {
                 } else if let anchor {
                     paletteOpen = false
                     paletteTool = nil
+                    lastPencilPaletteAnchor = anchor
                     pencilPalette = anchor
                 }
             default:
@@ -2053,68 +2096,196 @@ private struct NotebookView: View {
         }
     }
 
-    private var pageNavigation: some View {
-        HStack(spacing: 2) {
-            Button {
-                showsPageStrip.toggle()
-            } label: {
-                Image(systemName: showsPageStrip ? "rectangle.split.3x1.fill" : "rectangle.split.3x1")
-                    .foregroundStyle(showsPageStrip ? PolyaColors.accent : Color.primary)
-                    .frame(width: 44, height: 44)
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(showsPageStrip ? "Скрыть миниатюры листов" : "Показать миниатюры листов")
-            Divider().frame(height: 20)
-            pageControls
+    private var pageSidebarToggle: some View {
+        Button {
+            showsPageSidebar.toggle()
+        } label: {
+            Image(systemName: "sidebar.left")
+                .foregroundStyle(showsPageSidebar ? PolyaColors.accent : Color.primary)
+                .padding(7)
+                .background(showsPageSidebar ? PolyaColors.accent.opacity(0.13) : Color.clear,
+                            in: .rect(cornerRadius: 8))
         }
-        .modifier(GlassPanel())
+        .accessibilityLabel(showsPageSidebar ? "Скрыть страницы" : "Показать страницы")
+        .accessibilityAddTraits(showsPageSidebar ? .isSelected : [])
     }
 
-    private var pageStrip: some View {
-        ScrollViewReader { scroll in
-            ScrollView(.horizontal) {
-                LazyHStack(spacing: 10) {
-                    ForEach(Array(book.pages.enumerated()), id: \.element) { index, id in
-                        let selected = activePage == id
-                        Button {
-                            go(to: id)
-                        } label: {
-                            VStack(spacing: 3) {
-                                FirstPageCover(library: library, book: book, page: id, dark: dark, visible: true)
-                                    .padding(-4)
-                                    .frame(width: 48, height: 59)
-                                    .background(PolyaColors.panel, in: .rect(cornerRadius: 7))
-                                    .overlay {
-                                        RoundedRectangle(cornerRadius: 7)
-                                            .strokeBorder(selected ? PolyaColors.accent : .secondary.opacity(0.25),
-                                                          lineWidth: selected ? 2 : 1)
-                                    }
-                                Text(index + 1, format: .number)
-                                    .font(.caption2.monospacedDigit().weight(selected ? .semibold : .regular))
-                                    .foregroundStyle(selected ? PolyaColors.accent : Color.secondary)
-                            }
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Лист \(index + 1)")
-                        .accessibilityAddTraits(selected ? .isSelected : [])
-                        .id(id)
-                    }
+    private var pageNavigation: some View {
+        pageControls.modifier(GlassPanel())
+    }
+
+    private var pageSidebar: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 6) {
+                Text("Страницы")
+                    .font(.headline)
+                    .accessibilityAddTraits(.isHeader)
+                Spacer(minLength: 0)
+                Button("Закрыть страницы", systemImage: "xmark") {
+                    showsPageSidebar = false
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 7)
+                .labelStyle(.iconOnly)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
+                .buttonStyle(.plain)
             }
-            .scrollIndicators(.hidden)
-            .onChange(of: activePage, initial: true) { _, id in
-                guard let id else { return }
-                scroll.scrollTo(id, anchor: .center)
+            .padding(.leading, 14)
+            .padding(.trailing, 4)
+            Divider()
+            ScrollViewReader { scroll in
+                ScrollView(.vertical) {
+                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(minimum: 0), spacing: 10), count: 2),
+                              alignment: .center, spacing: 14) {
+                        ForEach(Array(book.pages.enumerated()), id: \.element) { index, id in
+                            pageThumbnail(id, index: index)
+                                .id(id)
+                        }
+                    }
+                    .padding(12)
+                }
+                .coordinateSpace(name: Self.pageRailSpace)
+                .onChange(of: pageReordering) { _, isReordering in
+                    if !isReordering { pageDropTarget = nil }
+                }
+                .onChange(of: activePage, initial: true) { _, id in
+                    guard let id else { return }
+                    scroll.scrollTo(id, anchor: .center)
+                }
+                .task {
+                    // Initial scroll waits until the lazy grid has been mounted.
+                    await Task.yield()
+                    if let id = activePage { scroll.scrollTo(id, anchor: .center) }
+                }
             }
         }
-        .frame(height: 86)
         .background(PolyaColors.panel)
-        .overlay(alignment: .top) { Rectangle().fill(PolyaColors.border).frame(height: 1) }
+        .overlay(alignment: .trailing) {
+            Rectangle().fill(PolyaColors.border).frame(width: 1).allowsHitTesting(false)
+        }
+        .clipped()
         .accessibilityElement(children: .contain)
-        .accessibilityLabel("Миниатюры листов")
+        .accessibilityLabel("Страницы")
+    }
+
+    private func pageThumbnail(_ id: UUID, index: Int) -> some View {
+        let selected = activePage == id
+        let targeted = pageDropTarget == id
+        return VStack(spacing: 0) {
+            Button {
+                go(to: id)
+            } label: {
+                VStack(spacing: 5) {
+                    FirstPageCover(library: library, book: book, page: id, dark: dark,
+                                   visible: true, fullBleed: true)
+                        .aspectRatio(Paper.size.width / Paper.size.height, contentMode: .fit)
+                        .background(PolyaColors.shelfBackground)
+                        .clipShape(.rect(cornerRadius: 6))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 6)
+                                .strokeBorder(selected ? PolyaColors.accent : PolyaColors.border,
+                                              lineWidth: selected ? 2 : 1)
+                        }
+                    Text(index + 1, format: .number)
+                        .font(.caption.monospacedDigit().weight(selected ? .semibold : .regular))
+                        .foregroundStyle(selected ? PolyaColors.accent : Color.secondary)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Лист \(index + 1)")
+            .accessibilityIdentifier("page-thumb-\(index + 1)")
+            .accessibilityAddTraits(selected ? .isSelected : [])
+            .contextMenu { pageActions(id, index: index) }
+
+            if book.pages.count > 1 {
+                Image(systemName: "line.3.horizontal")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(minWidth: 44, minHeight: 28)
+                    .contentShape(Rectangle())
+                    .highPriorityGesture(pageReorderGesture(for: id))
+                    .accessibilityLabel("Перетащить лист \(index + 1)")
+                    .accessibilityIdentifier("page-reorder-\(index + 1)")
+            }
+        }
+        .overlay(alignment: pageDropAfter ? .bottom : .top) {
+            if targeted {
+                Capsule().fill(PolyaColors.accent).frame(height: 3)
+                    .padding(.horizontal, 2)
+                    .offset(y: pageDropAfter ? 5 : -5)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+        }
+        .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(Self.pageRailSpace)) } action: { frame in
+            pageThumbnailFrames[id] = frame
+        }
+        .onDisappear { pageThumbnailFrames[id] = nil }
+    }
+
+    private func pageReorderGesture(for source: UUID) -> some Gesture {
+        DragGesture(minimumDistance: 6, coordinateSpace: .named(Self.pageRailSpace))
+            .updating($pageReordering) { _, dragging, _ in dragging = true }
+            .onChanged { value in
+                guard let target = pageDrop(at: value.location, excluding: source) else {
+                    pageDropTarget = nil
+                    return
+                }
+                pageDropAfter = target.after
+                pageDropTarget = target.id
+            }
+            .onEnded { value in
+                defer { pageDropTarget = nil }
+                guard let target = pageDrop(at: value.location, excluding: source), flush() else { return }
+                _ = library.movePage(book.id, page: source, relativeTo: target.id, after: target.after)
+            }
+    }
+
+    private func pageDrop(at point: CGPoint, excluding source: UUID) -> (id: UUID, after: Bool)? {
+        // Slightly extend hit areas into grid gaps, but choose the nearest card if they overlap.
+        guard let hit = pageThumbnailFrames
+            .filter({ $0.key != source && $0.value.insetBy(dx: -4, dy: -5).contains(point) })
+            .min(by: { hypot($0.value.midX - point.x, $0.value.midY - point.y) <
+                       hypot($1.value.midX - point.x, $1.value.midY - point.y) })
+        else { return nil }
+        return (hit.key, point.y >= hit.value.midY)
+    }
+
+    @ViewBuilder
+    private func pageActions(_ id: UUID, index: Int) -> some View {
+        let marked = book.bookmarks?.contains(id) == true
+        Button("Добавить лист перед", systemImage: "plus") {
+            guard flush(), let inserted = library.insertPage(book.id, relativeTo: id, after: false) else { return }
+            go(to: inserted)
+        }
+        Button("Добавить лист после", systemImage: "plus") {
+            guard flush(), let inserted = library.insertPage(book.id, relativeTo: id, after: true) else { return }
+            go(to: inserted)
+        }
+        Button("Дублировать лист", systemImage: "plus.square.on.square") {
+            guard flush(), let copy = library.duplicatePage(book.id, page: id) else { return }
+            go(to: copy)
+        }
+        Button("Переместить раньше", systemImage: "arrow.up") {
+            guard flush() else { return }
+            library.movePage(book.id, page: id, by: -1)
+        }.disabled(index == 0)
+        Button("Переместить позже", systemImage: "arrow.down") {
+            guard flush() else { return }
+            library.movePage(book.id, page: id, by: 1)
+        }.disabled(index + 1 == book.pages.count)
+        Button(marked ? "Убрать закладку" : "Добавить закладку", systemImage: marked ? "bookmark.fill" : "bookmark") {
+            library.toggleBookmark(book.id, page: id)
+        }
+        Button(marked ? "Назвать закладку…" : "Добавить в оглавление…", systemImage: "text.badge.plus") {
+            bookmarkName = book.bookmarkTitles?[id] ?? ""
+            bookmarkToName = id
+        }
+        Button("Удалить лист…", systemImage: "trash", role: .destructive) {
+            pageToDelete = id
+        }.disabled(book.pages.count <= 1)
     }
 
     private var pageControls: some View {
@@ -2130,29 +2301,7 @@ private struct NotebookView: View {
                 Button("Вписать лист", systemImage: "arrow.down.right.and.arrow.up.left") {
                     pageJump = NotebookScrollRequest(page: activePage, animated: false, fit: true)
                 }
-                let marked = book.bookmarks?.contains(activePage) == true
-                Button(marked ? "Убрать закладку" : "Добавить закладку", systemImage: marked ? "bookmark.fill" : "bookmark") {
-                    library.toggleBookmark(book.id, page: activePage)
-                }
-                Button(marked ? "Назвать закладку…" : "Добавить в оглавление…", systemImage: "text.badge.plus") {
-                    bookmarkName = book.bookmarkTitles?[activePage] ?? ""
-                    bookmarkToName = activePage
-                }
-                Button("Дублировать лист", systemImage: "doc.on.doc") {
-                    guard flush(), let copy = library.duplicatePage(book.id, page: activePage) else { return }
-                    go(to: copy)
-                }
-                Button("Переместить раньше", systemImage: "arrow.up") {
-                    guard flush() else { return }
-                    library.movePage(book.id, page: activePage, by: -1)
-                }.disabled(pageNumber == 1)
-                Button("Переместить позже", systemImage: "arrow.down") {
-                    guard flush() else { return }
-                    library.movePage(book.id, page: activePage, by: 1)
-                }.disabled(pageNumber == book.pages.count)
-                Button("Удалить лист…", systemImage: "trash", role: .destructive) {
-                    pageToDelete = activePage
-                }.disabled(book.pages.count == 1)
+
             }
         } label: {
             HStack(spacing: 5) {

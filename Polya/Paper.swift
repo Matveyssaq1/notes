@@ -241,7 +241,8 @@ final class WritingCanvas: PKCanvasView {
     private func configureEditGestures() {
         let pencilAndPointer = [UITouch.TouchType.pencil, .indirectPointer].map { NSNumber(value: $0.rawValue) }
         func prepare(_ view: UIView, insideMenu: Bool) {
-            let menu = view.interactions.compactMap { $0 as? UIEditMenuInteraction }.first
+            let menu = view.interactions.compactMap { $0 as? UIEditMenuInteraction }
+                .first { !($0.delegate is FigureGesture) }
             if let menu { systemEditMenu = menu }
             let isEditingView = insideMenu || menu != nil
             if isEditingView {
@@ -366,45 +367,113 @@ func figureStroke(outline: [CGPoint], ink: UIColor, width: CGFloat) -> PKStroke 
                     path: PKStrokePath(controlPoints: samples, creationDate: .now))
 }
 
-private final class FigureGesture: UIGestureRecognizer {
+private final class FigureGesture: UIGestureRecognizer, UIEditMenuInteractionDelegate {
     var figure: DrawingFigure = .rectangle
     var ink: UIColor = .black
     var previewInk: UIColor = .black
     var width: CGFloat = 3
-    var didDraw: ((WritingCanvas, PKStroke) -> Void)?
+    var didCommit: ((WritingCanvas, PKDrawing) -> Void)?
+    var didTouchPencil: (() -> Void)?
+    var usesLasso = false {
+        didSet { if oldValue != usesLasso { clearSelection() } }
+    }
+
+    private struct Selection {
+        let indices: Set<Int>
+        let drawing: PKDrawing
+        let box: SelectionBox
+        let contentBounds: CGRect
+    }
+
+    private enum Edit {
+        case idle, figure, lasso, move, rotate
+    }
+
+    private var edit = Edit.idle
     private var start = CGPoint.zero
+    private var maximumTravel: CGFloat = 0
+    private var trace: [CGPoint] = []
+    private var selection: Selection?
+    private var dragSnapshot: Selection?
+    private var dragTransform = CGAffineTransform.identity
     private let preview = CAShapeLayer()
+    private let selectionLayer = CAShapeLayer()
+    private let handleLayer = CAShapeLayer()
+    private let rotationGlyph = CAShapeLayer()
+    private lazy var menu = UIEditMenuInteraction(delegate: self)
+    private var menuActive = false
+
+    var isTransforming: Bool { dragSnapshot != nil }
+
+    func attach(to canvas: WritingCanvas) {
+        canvas.addInteraction(menu)
+        canvas.layer.addSublayer(selectionLayer)
+        canvas.layer.addSublayer(handleLayer)
+        handleLayer.addSublayer(rotationGlyph)
+    }
+
+    func clearSelection() {
+        selection = nil
+        selectionLayer.path = nil
+        handleLayer.path = nil
+        rotationGlyph.path = nil
+        if menuActive { menu.dismissMenu() }
+        menuActive = false
+    }
+
+    func drawingDidChange(_ drawing: PKDrawing) {
+        guard let selection, !isTransforming, selection.drawing != drawing else { return }
+        clearSelection()
+    }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
         guard let canvas = view as? WritingCanvas, let touch = touches.first else {
             state = .failed
             return
         }
+        didTouchPencil?()
+        if menuActive { menu.dismissMenu() }
+        menuActive = false
+        drawingDidChange(canvas.drawing)
         start = touch.preciseLocation(in: canvas)
-        preview.frame = canvas.bounds
-        preview.fillColor = nil
-        preview.strokeColor = previewInk.cgColor
-        preview.lineWidth = width
-        preview.lineCap = .round
-        preview.lineJoin = .round
-        canvas.layer.addSublayer(preview)
+        maximumTravel = 0
+        let zoom = screenScale(of: canvas)
+        if let selection, hypot(start.x - selection.box.handle.x, start.y - selection.box.handle.y) <= 23 / zoom {
+            edit = .rotate
+            dragSnapshot = selection
+        } else if usesLasso, let selection, selection.box.contains(start) {
+            edit = .move
+            dragSnapshot = selection
+        } else if usesLasso {
+            clearSelection()
+            edit = .lasso
+            trace = [start]
+            preparePreview(on: canvas, forLasso: true)
+            drawTrace()
+        } else {
+            edit = .figure
+            preparePreview(on: canvas, forLasso: false)
+        }
         state = .began
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
-        guard let canvas = view, let touch = touches.first else { return }
-        let outline = points(at: touch, in: canvas)
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        if let outline, let first = outline.first {
-            let path = CGMutablePath()
-            path.move(to: first)
-            for point in outline.dropFirst() { path.addLine(to: point) }
-            preview.path = path
-        } else {
-            preview.path = nil
+        guard let canvas = view as? WritingCanvas, let touch = touches.first else { return }
+        let location = touch.preciseLocation(in: canvas)
+        let zoom = screenScale(of: canvas)
+        let samples = (event.coalescedTouches(for: touch) ?? [touch]).map { $0.preciseLocation(in: canvas) }
+        updateTravel(samples + [location], zoom: zoom)
+        switch edit {
+        case .lasso:
+            appendTrace(samples + [location], zoom: zoom)
+            drawTrace()
+        case .figure:
+            if maximumTravel >= 5 { clearSelection() }
+            drawFigure(maximumTravel >= 5 ? points(at: location, in: canvas) : nil)
+        case .move, .rotate:
+            if maximumTravel >= 5 { updateTransform(at: location, in: canvas) }
+        case .idle: return
         }
-        CATransaction.commit()
         state = .changed
     }
 
@@ -413,8 +482,51 @@ private final class FigureGesture: UIGestureRecognizer {
             state = .cancelled
             return
         }
-        if let outline = points(at: touch, in: canvas) {
-            didDraw?(canvas, figureStroke(outline: outline, ink: ink, width: width))
+        let location = touch.preciseLocation(in: canvas)
+        let zoom = screenScale(of: canvas)
+        updateTravel([location], zoom: zoom)
+        switch edit {
+        case .lasso:
+            appendTrace([location], zoom: zoom, includeEnd: true)
+            if let area = lassoArea(trace, minimumSize: 5 / zoom) {
+                let bounds = area.boundingBoxOfPath
+                let indices = canvas.drawing.strokes.enumerated().compactMap { index, stroke in
+                    stroke.isHit(by: area, bounds: bounds) ? index : nil
+                }
+                select(Set(indices), on: canvas)
+            }
+        case .figure:
+            if maximumTravel >= 5 {
+                if let outline = points(at: location, in: canvas) {
+                    let strokes = canvas.drawing.strokes
+                    let drawing = PKDrawing(strokes: strokes + [figureStroke(outline: outline, ink: ink, width: width)])
+                    didCommit?(canvas, drawing)
+                    select([strokes.count], on: canvas)
+                }
+            } else if let index = strokeIndex(at: location, in: canvas, zoom: zoom) {
+                let wasSelected = selection?.indices == [index]
+                select([index], on: canvas)
+                if wasSelected { showMenu(at: location) }
+            } else {
+                clearSelection()
+            }
+        case .move, .rotate:
+            if let snapshot = dragSnapshot {
+                if maximumTravel >= 5 { updateTransform(at: location, in: canvas) }
+                let finalDrawing = canvas.drawing
+                let box = snapshot.box.applying(dragTransform).fittingHandle(in: canvas.bounds, zoom: zoom)
+                selection = Selection(indices: snapshot.indices, drawing: finalDrawing, box: box,
+                                      contentBounds: selectedBounds(in: finalDrawing, indices: snapshot.indices))
+                drawSelection(box, on: canvas)
+                if !dragTransform.isIdentity {
+                    canvas.registerDrawingUndo(snapshot.drawing)
+                    didCommit?(canvas, finalDrawing)
+                } else if edit == .move, maximumTravel < 5 {
+                    showMenu(at: location)
+                }
+            }
+            dragSnapshot = nil
+        case .idle: break
         }
         state = .ended
     }
@@ -422,17 +534,234 @@ private final class FigureGesture: UIGestureRecognizer {
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) { state = .cancelled }
 
     override func reset() {
+        if let snapshot = dragSnapshot, let canvas = view as? WritingCanvas {
+            canvas.drawing = snapshot.drawing
+            if selection != nil {
+                selection = snapshot
+                drawSelection(snapshot.box, on: canvas)
+            }
+        }
+        dragSnapshot = nil
+        dragTransform = .identity
+        edit = .idle
+        trace.removeAll(keepingCapacity: true)
         preview.removeFromSuperlayer()
         preview.path = nil
         super.reset()
     }
 
-    private func points(at touch: UITouch, in canvas: UIView) -> [CGPoint]? {
-        let location = touch.preciseLocation(in: canvas)
+    private func showMenu(at point: CGPoint) {
+        menuActive = true
+        menu.presentEditMenu(with: UIEditMenuConfiguration(identifier: nil, sourcePoint: point))
+    }
+
+    func editMenuInteraction(_ interaction: UIEditMenuInteraction, menuFor configuration: UIEditMenuConfiguration,
+                             suggestedActions: [UIMenuElement]) -> UIMenu? {
+        guard selection != nil else { return nil }
+        return UIMenu(children: [
+            UIAction(title: "Вырезать", image: UIImage(systemName: "scissors")) { [weak self] _ in
+                self?.copySelection(remove: true)
+            },
+            UIAction(title: "Скопировать", image: UIImage(systemName: "document.on.document")) { [weak self] _ in
+                self?.copySelection(remove: false)
+            },
+            UIAction(title: "Дублировать", image: UIImage(systemName: "plus.square.on.square")) { [weak self] _ in
+                self?.duplicateSelection()
+            },
+            UIAction(title: "Удалить", image: UIImage(systemName: "trash"), attributes: .destructive) { [weak self] _ in
+                self?.removeSelection()
+            }
+        ])
+    }
+
+    private func copySelection(remove: Bool) {
+        guard let selection else { return }
+        let strokes = selection.drawing.strokes.enumerated().compactMap { index, stroke in
+            selection.indices.contains(index) ? stroke : nil
+        }
+        let drawing = PKDrawing(strokes: strokes)
+        UIPasteboard.general.setData(drawing.dataRepresentation(), forPasteboardType: PKAppleDrawingTypeIdentifier as String)
+        if remove { removeSelection() }
+    }
+
+    private func removeSelection() {
+        guard let selection, let canvas = view as? WritingCanvas else { return }
+        let remaining = selection.drawing.strokes.enumerated().compactMap { index, stroke in
+            selection.indices.contains(index) ? nil : stroke
+        }
+        clearSelection()
+        didCommit?(canvas, PKDrawing(strokes: remaining))
+    }
+
+    private func duplicateSelection() {
+        guard let selection, let canvas = view as? WritingCanvas else { return }
+        let offset = 16 / screenScale(of: canvas)
+        let strokes = selection.drawing.strokes
+        let copies = strokes.enumerated().compactMap { index, stroke in
+            selection.indices.contains(index)
+                ? stroke.applyingPageTransform(CGAffineTransform(translationX: offset, y: offset)) : nil
+        }
+        didCommit?(canvas, PKDrawing(strokes: strokes + copies))
+        select(Set(strokes.count..<(strokes.count + copies.count)), on: canvas)
+    }
+
+    private func screenScale(of canvas: WritingCanvas) -> CGFloat {
+        max(0.01, canvas.convert(CGRect(x: 0, y: 0, width: 1, height: 1), to: canvas.window).width)
+    }
+
+    private func updateTravel(_ samples: [CGPoint], zoom: CGFloat) {
+        for point in samples {
+            maximumTravel = max(maximumTravel, hypot(point.x - start.x, point.y - start.y) * zoom)
+        }
+    }
+
+    private func preparePreview(on canvas: WritingCanvas, forLasso: Bool) {
+        let zoom = screenScale(of: canvas)
+        preview.frame = canvas.bounds
+        preview.fillColor = nil
+        preview.strokeColor = (forLasso ? UIColor.systemBlue : previewInk).cgColor
+        preview.lineWidth = forLasso ? 2 / zoom : width
+        preview.lineDashPattern = forLasso ? [NSNumber(value: 5 / Double(zoom)), NSNumber(value: 4 / Double(zoom))] : nil
+        preview.lineCap = .round
+        preview.lineJoin = .round
+        preview.actions = ["path": NSNull()]
+        canvas.layer.addSublayer(preview)
+    }
+
+    private func appendTrace(_ points: [CGPoint], zoom: CGFloat, includeEnd: Bool = false) {
+        for (index, point) in points.enumerated() {
+            if let last = trace.last, last != point,
+               hypot(last.x - point.x, last.y - point.y) >= 1 / zoom || (includeEnd && index == points.count - 1) {
+                trace.append(point)
+            }
+        }
+    }
+
+    private func drawTrace() { drawFigure(trace) }
+
+    private func drawFigure(_ points: [CGPoint]?) {
+        guard let points, !points.isEmpty else { preview.path = nil; return }
+        let path = CGMutablePath()
+        path.addLines(between: points)
+        preview.path = path
+    }
+
+    private func points(at location: CGPoint, in canvas: UIView) -> [CGPoint]? {
         let bounds = canvas.bounds.insetBy(dx: width / 2, dy: width / 2)
         let end = CGPoint(x: min(max(location.x, bounds.minX), bounds.maxX),
                           y: min(max(location.y, bounds.minY), bounds.maxY))
         return figure.outline(from: start, to: end)
+    }
+
+    private func strokeIndex(at point: CGPoint, in canvas: WritingCanvas, zoom: CGFloat) -> Int? {
+        let sweep = eraserSweep(points: [point], width: 24 / zoom)
+        let bounds = sweep.boundingBoxOfPath
+        let strokes = canvas.drawing.strokes
+        if let outline = strokes.indices.reversed().first(where: { strokes[$0].isHit(by: sweep, bounds: bounds) }) {
+            return outline
+        }
+        return strokes.indices.reversed().first { index in
+            let stroke = strokes[index]
+            guard stroke.mask == nil, stroke.renderBounds.contains(point),
+                  let first = stroke.path.first, let last = stroke.path.last else { return false }
+            let a = first.location.applying(stroke.transform), b = last.location.applying(stroke.transform)
+            guard hypot(a.x - b.x, a.y - b.y) <= 4 / zoom else { return false }
+            let visible = stroke.path.interpolatedPoints(by: .distance(4 / zoom)).map { $0.location.applying(stroke.transform) }
+            return lassoArea(visible, minimumSize: 8 / zoom)?.contains(point) ?? false
+        }
+    }
+
+    private func select(_ indices: Set<Int>, on canvas: WritingCanvas) {
+        guard !indices.isEmpty else { clearSelection(); return }
+        let drawing = canvas.drawing
+        let bounds = selectedBounds(in: drawing, indices: indices)
+        guard !bounds.isNull, !bounds.isInfinite else { clearSelection(); return }
+        let box = SelectionBox(bounds: bounds, canvas: canvas.bounds, zoom: screenScale(of: canvas))
+        selection = Selection(indices: indices, drawing: drawing, box: box, contentBounds: bounds)
+        drawSelection(box, on: canvas)
+    }
+
+    private func selectedBounds(in drawing: PKDrawing, indices: Set<Int>) -> CGRect {
+        drawing.strokes.enumerated().reduce(into: .null) { area, item in
+            if indices.contains(item.offset) { area = area.union(item.element.renderBounds) }
+        }
+    }
+
+    private func updateTransform(at point: CGPoint, in canvas: WritingCanvas) {
+        guard let snapshot = dragSnapshot else { return }
+        let transform: CGAffineTransform
+        switch edit {
+        case .rotate:
+            guard let rotation = selectionRotation(around: snapshot.box.center, from: start, to: point,
+                                                   minimumRadius: 8 / screenScale(of: canvas)) else { return }
+            transform = rotation
+        case .move:
+            let bounds = snapshot.contentBounds
+            let limits = canvas.bounds
+            // Use the gesture's original ink bounds so movement never accumulates
+            // and cannot push an on-page mark off the paper.
+            let minX = min(0, limits.minX - bounds.minX), maxX = max(0, limits.maxX - bounds.maxX)
+            let minY = min(0, limits.minY - bounds.minY), maxY = max(0, limits.maxY - bounds.maxY)
+            transform = CGAffineTransform(translationX: min(maxX, max(minX, point.x - start.x)),
+                                          y: min(maxY, max(minY, point.y - start.y)))
+        default: return
+        }
+        guard transform != dragTransform else { return }
+        dragTransform = transform
+        let strokes = snapshot.drawing.strokes.enumerated().map { index, stroke in
+            snapshot.indices.contains(index) ? stroke.applyingPageTransform(transform) : stroke
+        }
+        canvas.drawing = PKDrawing(strokes: strokes)
+        drawSelection(snapshot.box.applying(transform), on: canvas)
+    }
+
+    private func drawSelection(_ box: SelectionBox, on canvas: WritingCanvas) {
+        let zoom = screenScale(of: canvas)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        // Keep the affordance above PencilKit's content layers after a live redraw.
+        canvas.layer.addSublayer(selectionLayer)
+        canvas.layer.addSublayer(handleLayer)
+        let outline = CGMutablePath()
+        outline.addLines(between: box.corners)
+        outline.closeSubpath()
+        outline.move(to: box.stem)
+        outline.addLine(to: box.handle)
+        selectionLayer.frame = canvas.bounds
+        selectionLayer.path = outline
+        selectionLayer.fillColor = nil
+        selectionLayer.strokeColor = UIColor.systemBlue.cgColor
+        selectionLayer.lineWidth = 1.5 / zoom
+        selectionLayer.lineJoin = .round
+
+        let radius = 8 / zoom
+        let handle = CGMutablePath()
+        handle.addEllipse(in: CGRect(x: box.handle.x - radius, y: box.handle.y - radius,
+                                     width: radius * 2, height: radius * 2))
+        handleLayer.frame = canvas.bounds
+        handleLayer.path = handle
+        handleLayer.fillColor = UIColor.systemBlue.cgColor
+        handleLayer.strokeColor = UIColor.white.cgColor
+        handleLayer.lineWidth = 1.5 / zoom
+
+        let glyphRadius = 3.8 / zoom
+        let arrow = CGMutablePath()
+        let end = CGFloat.pi * 0.06
+        arrow.addArc(center: box.handle, radius: glyphRadius, startAngle: .pi * 0.48,
+                     endAngle: end, clockwise: false)
+        let tip = CGPoint(x: box.handle.x + glyphRadius * cos(end),
+                          y: box.handle.y + glyphRadius * sin(end))
+        arrow.move(to: CGPoint(x: tip.x - 2.2 / zoom, y: tip.y - 1.5 / zoom))
+        arrow.addLine(to: tip)
+        arrow.addLine(to: CGPoint(x: tip.x + 0.9 / zoom, y: tip.y - 2.2 / zoom))
+        rotationGlyph.frame = canvas.bounds
+        rotationGlyph.path = arrow
+        rotationGlyph.strokeColor = UIColor.white.cgColor
+        rotationGlyph.fillColor = nil
+        rotationGlyph.lineWidth = 1.15 / zoom
+        rotationGlyph.lineCap = .round
+        rotationGlyph.lineJoin = .round
+        CATransaction.commit()
     }
 }
 
@@ -1174,7 +1503,8 @@ struct PaperEditor: UIViewRepresentable {
         }
 
         func canvasViewDrawingDidChange(_ canvasView: PKCanvasView) {
-            guard !isReplacing, !strokeEraser.isErasing else { return }
+            guard !isReplacing, !strokeEraser.isErasing, !figureGesture.isTransforming else { return }
+            figureGesture.drawingDidChange(canvasView.drawing)
             let strokes = canvasView.drawing.strokes
             if let pendingStroke, strokes.count > pendingStroke.count {
                 guard !pencilHold.isTouching else { return }
@@ -1205,9 +1535,13 @@ struct PaperEditor: UIViewRepresentable {
             }
         }
 
-        fileprivate func addFigure(_ stroke: PKStroke, to canvas: WritingCanvas) {
+        fileprivate func commitFigureEdit(_ drawing: PKDrawing, to canvas: WritingCanvas) {
             pendingStroke = nil
-            replace(canvas, with: canvas.drawing.strokes + [stroke])
+            if drawing != canvas.drawing {
+                isReplacing = true
+                canvas.replaceDrawing(drawing)
+                isReplacing = false
+            }
             didChange(canvas.drawing)
         }
 
@@ -1238,10 +1572,11 @@ struct PaperEditor: UIViewRepresentable {
         let figures = context.coordinator.figureGesture
         figures.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.pencil.rawValue)]
         figures.isEnabled = false
-        figures.didDraw = { [weak coordinator = context.coordinator] canvas, stroke in
-            coordinator?.addFigure(stroke, to: canvas)
+        figures.didCommit = { [weak coordinator = context.coordinator] canvas, drawing in
+            coordinator?.commitFigureEdit(drawing, to: canvas)
         }
         view.canvas.addGestureRecognizer(figures)
+        figures.attach(to: view.canvas)
         let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.fingerTapped))
         tap.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
         tap.cancelsTouchesInView = false
@@ -1281,7 +1616,13 @@ struct PaperEditor: UIViewRepresentable {
         coordinator.strokeEraser.width = width
         let drawsFigure = tool == .figure || tool == .line
         let shapes = coordinator.figureGesture
-        if shapes.isEnabled != drawsFigure { shapes.isEnabled = drawsFigure }
+        let usesSelection = drawsFigure || tool == .lasso
+        if shapes.isEnabled != usesSelection {
+            shapes.isEnabled = usesSelection
+            if !usesSelection { shapes.clearSelection() }
+        }
+        shapes.usesLasso = tool == .lasso
+        shapes.didTouchPencil = onPencilTouch
         shapes.figure = tool == .line ? .line : figure
         shapes.ink = ink
         shapes.previewInk = previewInk
@@ -1295,7 +1636,7 @@ struct PaperEditor: UIViewRepresentable {
             coordinator.width = width
             coordinator.eraserMode = eraserMode
         }
-        let usesPencilKit = !erasesStrokes && !drawsFigure
+        let usesPencilKit = !erasesStrokes && !usesSelection
         if view.canvas.drawingGestureRecognizer.isEnabled != usesPencilKit {
             view.canvas.drawingGestureRecognizer.isEnabled = usesPencilKit
         }

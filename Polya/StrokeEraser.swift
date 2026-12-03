@@ -12,6 +12,13 @@ func eraserSweep(points: [CGPoint], width: CGFloat) -> CGPath {
 }
 
 extension PKStroke {
+    // Compose in page coordinates: the stroke's existing transform and partial
+    // eraser mask must survive a lasso move or rotation.
+    func applyingPageTransform(_ pageTransform: CGAffineTransform) -> PKStroke {
+        PKStroke(ink: ink, path: path, transform: transform.concatenating(pageTransform),
+                 mask: mask, randomSeed: randomSeed)
+    }
+
     func isHit(by sweep: CGPath, bounds: CGRect) -> Bool {
         guard bounds.intersects(renderBounds) else { return false }
         var inverse = transform.inverted()
