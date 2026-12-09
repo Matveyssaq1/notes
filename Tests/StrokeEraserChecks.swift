@@ -35,7 +35,33 @@ struct StrokeEraserChecks {
         let rotatedMasked = masked.applyingPageTransform(rotation)
         precondition(!hit(rotatedMasked, [CGPoint(x: -20, y: 50)], width: 8))
         precondition(hit(rotatedMasked, [CGPoint(x: -20, y: 25)], width: 8))
+        checkScratch(ink: ink)
         print("Stroke hit-testing and transform checks passed")
+    }
+
+    static func checkScratch(ink: PKInk) {
+        func stroke(_ positions: [CGPoint]) -> PKStroke {
+            PKStroke(ink: ink, path: PKStrokePath(controlPoints: positions.enumerated().map { index, point in
+                PKStrokePoint(location: point, timeOffset: Double(index) / 120,
+                              size: CGSize(width: 2, height: 2), opacity: 1,
+                              force: 1, azimuth: 0, altitude: .pi / 2)
+            }, creationDate: .now))
+        }
+        let trace = [CGPoint(x: 0, y: 21), CGPoint(x: 54, y: 22),
+                     CGPoint(x: 4, y: 27), CGPoint(x: 50, y: 31)]
+        let gesture = stroke(trace)
+        let crossed = stroke([CGPoint(x: 27, y: 6), CGPoint(x: 27, y: 39)])
+        let nearby = stroke([CGPoint(x: 12, y: 36), CGPoint(x: 47, y: 36)])
+        let longLine = stroke([CGPoint(x: -100, y: 24), CGPoint(x: 140, y: 24)])
+        let old = [crossed, nearby, longLine]
+        precondition(scratchCandidate(trace))
+        precondition(!scratchCandidate([CGPoint(x: 0, y: 0), CGPoint(x: 20, y: 1),
+                                       CGPoint(x: 40, y: 2), CGPoint(x: 60, y: 0)]))
+        precondition(gesture.erasingStrokes(in: old[...], pencilTrace: trace)?.map(\.renderBounds)
+                     == [nearby.renderBounds, longLine.renderBounds])
+        precondition(gesture.erasingStrokes(in: [nearby, longLine][...], pencilTrace: trace) == nil)
+        let rotatedTrace = trace.map { $0.applying(CGAffineTransform(rotationAngle: .pi / 2)) }
+        precondition(scratchCandidate(rotatedTrace), "A vertical scratch erases, too")
     }
 
     static func hit(_ stroke: PKStroke, _ points: [CGPoint], width: CGFloat) -> Bool {

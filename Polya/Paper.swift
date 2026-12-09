@@ -386,7 +386,7 @@ private final class FigureGesture: UIGestureRecognizer, UIEditMenuInteractionDel
     }
 
     private enum Edit {
-        case idle, figure, lasso, move, rotate
+        case idle, figure, lasso, move, rotate, resize
     }
 
     private var edit = Edit.idle
@@ -400,6 +400,8 @@ private final class FigureGesture: UIGestureRecognizer, UIEditMenuInteractionDel
     private let selectionLayer = CAShapeLayer()
     private let handleLayer = CAShapeLayer()
     private let rotationGlyph = CAShapeLayer()
+    private let resizeHandleLayer = CAShapeLayer()
+    private var resizeCorner = 2
     private lazy var menu = UIEditMenuInteraction(delegate: self)
     private var menuActive = false
 
@@ -410,6 +412,7 @@ private final class FigureGesture: UIGestureRecognizer, UIEditMenuInteractionDel
         canvas.layer.addSublayer(selectionLayer)
         canvas.layer.addSublayer(handleLayer)
         handleLayer.addSublayer(rotationGlyph)
+        canvas.layer.addSublayer(resizeHandleLayer)
     }
 
     func clearSelection() {
@@ -417,6 +420,7 @@ private final class FigureGesture: UIGestureRecognizer, UIEditMenuInteractionDel
         selectionLayer.path = nil
         handleLayer.path = nil
         rotationGlyph.path = nil
+        resizeHandleLayer.path = nil
         if menuActive { menu.dismissMenu() }
         menuActive = false
     }
@@ -438,7 +442,12 @@ private final class FigureGesture: UIGestureRecognizer, UIEditMenuInteractionDel
         start = touch.preciseLocation(in: canvas)
         maximumTravel = 0
         let zoom = screenScale(of: canvas)
-        if let selection, hypot(start.x - selection.box.handle.x, start.y - selection.box.handle.y) <= 23 / zoom {
+        if usesLasso, let selection, let handle = resizeHandle(for: selection.box, on: canvas),
+           hypot(start.x - handle.point.x, start.y - handle.point.y) <= 16 / zoom {
+            resizeCorner = handle.index
+            edit = .resize
+            dragSnapshot = selection
+        } else if let selection, hypot(start.x - selection.box.handle.x, start.y - selection.box.handle.y) <= 20 / zoom {
             edit = .rotate
             dragSnapshot = selection
         } else if usesLasso, let selection, selection.box.contains(start) {
@@ -470,7 +479,7 @@ private final class FigureGesture: UIGestureRecognizer, UIEditMenuInteractionDel
         case .figure:
             if maximumTravel >= 5 { clearSelection() }
             drawFigure(maximumTravel >= 5 ? points(at: location, in: canvas) : nil)
-        case .move, .rotate:
+        case .move, .rotate, .resize:
             if maximumTravel >= 5 { updateTransform(at: location, in: canvas) }
         case .idle: return
         }
@@ -494,6 +503,7 @@ private final class FigureGesture: UIGestureRecognizer, UIEditMenuInteractionDel
                     stroke.isHit(by: area, bounds: bounds) ? index : nil
                 }
                 select(Set(indices), on: canvas)
+                if let selection { showMenu(at: selection.box.center) }
             }
         case .figure:
             if maximumTravel >= 5 {
@@ -510,7 +520,7 @@ private final class FigureGesture: UIGestureRecognizer, UIEditMenuInteractionDel
             } else {
                 clearSelection()
             }
-        case .move, .rotate:
+        case .move, .rotate, .resize:
             if let snapshot = dragSnapshot {
                 if maximumTravel >= 5 { updateTransform(at: location, in: canvas) }
                 let finalDrawing = canvas.drawing
@@ -558,10 +568,7 @@ private final class FigureGesture: UIGestureRecognizer, UIEditMenuInteractionDel
     func editMenuInteraction(_ interaction: UIEditMenuInteraction, menuFor configuration: UIEditMenuConfiguration,
                              suggestedActions: [UIMenuElement]) -> UIMenu? {
         guard selection != nil else { return nil }
-        return UIMenu(children: [
-            UIAction(title: "Вырезать", image: UIImage(systemName: "scissors")) { [weak self] _ in
-                self?.copySelection(remove: true)
-            },
+        var actions: [UIMenuElement] = [
             UIAction(title: "Скопировать", image: UIImage(systemName: "document.on.document")) { [weak self] _ in
                 self?.copySelection(remove: false)
             },
@@ -571,7 +578,13 @@ private final class FigureGesture: UIGestureRecognizer, UIEditMenuInteractionDel
             UIAction(title: "Удалить", image: UIImage(systemName: "trash"), attributes: .destructive) { [weak self] _ in
                 self?.removeSelection()
             }
-        ])
+        ]
+        if !usesLasso {
+            actions.insert(UIAction(title: "Вырезать", image: UIImage(systemName: "scissors")) { [weak self] _ in
+                self?.copySelection(remove: true)
+            }, at: 0)
+        }
+        return UIMenu(children: actions)
     }
 
     private func copySelection(remove: Bool) {
@@ -691,6 +704,13 @@ private final class FigureGesture: UIGestureRecognizer, UIEditMenuInteractionDel
         guard let snapshot = dragSnapshot else { return }
         let transform: CGAffineTransform
         switch edit {
+        case .resize:
+            let corner = snapshot.box.corners[resizeCorner]
+            let anchor = snapshot.box.corners[(resizeCorner + 2) % snapshot.box.corners.count]
+            let travel = CGPoint(x: point.x - start.x, y: point.y - start.y)
+            guard let resized = selectionResize(around: anchor, from: corner, travel: travel,
+                                                content: snapshot.contentBounds, canvas: canvas.bounds) else { return }
+            transform = resized
         case .rotate:
             guard let rotation = selectionRotation(around: snapshot.box.center, from: start, to: point,
                                                    minimumRadius: 8 / screenScale(of: canvas)) else { return }
@@ -715,6 +735,19 @@ private final class FigureGesture: UIGestureRecognizer, UIEditMenuInteractionDel
         drawSelection(snapshot.box.applying(transform), on: canvas)
     }
 
+    private func resizeHandle(for box: SelectionBox, on canvas: WritingCanvas) -> (index: Int, point: CGPoint)? {
+        let zoom = screenScale(of: canvas)
+        let usable = canvas.bounds.insetBy(dx: 10 / zoom, dy: 10 / zoom)
+        guard !usable.isEmpty else { return nil }
+        for index in [2, 1, 3, 0] {
+            let corner = box.corners[index]
+            let point = CGPoint(x: min(max(corner.x, usable.minX), usable.maxX),
+                                y: min(max(corner.y, usable.minY), usable.maxY))
+            if hypot(point.x - box.handle.x, point.y - box.handle.y) >= 26 / zoom { return (index, point) }
+        }
+        return nil
+    }
+
     private func drawSelection(_ box: SelectionBox, on canvas: WritingCanvas) {
         let zoom = screenScale(of: canvas)
         CATransaction.begin()
@@ -722,6 +755,7 @@ private final class FigureGesture: UIGestureRecognizer, UIEditMenuInteractionDel
         // Keep the affordance above PencilKit's content layers after a live redraw.
         canvas.layer.addSublayer(selectionLayer)
         canvas.layer.addSublayer(handleLayer)
+        canvas.layer.addSublayer(resizeHandleLayer)
         let outline = CGMutablePath()
         outline.addLines(between: box.corners)
         outline.closeSubpath()
@@ -761,6 +795,18 @@ private final class FigureGesture: UIGestureRecognizer, UIEditMenuInteractionDel
         rotationGlyph.lineWidth = 1.15 / zoom
         rotationGlyph.lineCap = .round
         rotationGlyph.lineJoin = .round
+        resizeHandleLayer.frame = canvas.bounds
+        resizeHandleLayer.fillColor = UIColor.white.cgColor
+        resizeHandleLayer.strokeColor = UIColor.systemBlue.cgColor
+        resizeHandleLayer.lineWidth = 1.8 / zoom
+        if usesLasso, let resize = resizeHandle(for: box, on: canvas) {
+            let side = 13 / zoom
+            let rect = CGRect(x: resize.point.x - side / 2, y: resize.point.y - side / 2,
+                              width: side, height: side)
+            resizeHandleLayer.path = CGPath(roundedRect: rect, cornerWidth: 3 / zoom, cornerHeight: 3 / zoom, transform: nil)
+        } else {
+            resizeHandleLayer.path = nil
+        }
         CATransaction.commit()
     }
 }
@@ -771,6 +817,7 @@ private final class PencilHold: UIGestureRecognizer {
     var didTouchPencil: (() -> Void)?
     var didLift: (() -> Void)?
     private(set) var shape: PKStroke?
+    private(set) var completedTrace: [CGPoint] = []
     private(set) var isTouching = false
     private var points: [CGPoint] = []
     private var anchor = CGPoint.zero
@@ -789,6 +836,7 @@ private final class PencilHold: UIGestureRecognizer {
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
         didTouchPencil?()
         clearPreview()
+        completedTrace.removeAll(keepingCapacity: true)
         guard tracksShapes, let canvas = view as? WritingCanvas, let touch = touches.first else {
             state = .failed
             return
@@ -830,6 +878,10 @@ private final class PencilHold: UIGestureRecognizer {
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
+        if resize == nil, let canvas = view as? WritingCanvas, let touch = touches.first, isTouching {
+            let last = touch.preciseLocation(in: canvas)
+            completedTrace = points.last == last ? points : points + [last]
+        }
         if let resize, let canvas = view as? WritingCanvas, let touch = touches.first,
            let tool = canvas.tool as? PKInkingTool {
             let location = touch.preciseLocation(in: canvas)
@@ -1517,7 +1569,7 @@ struct PaperEditor: UIViewRepresentable {
                         renderingShape = true
                         replace(canvas, with: Array(older) + [shape])
                     } else if scratchErase && !ruler && tool != .highlighter,
-                       let remaining = last.erasingStrokes(in: older) {
+                       let remaining = last.erasingStrokes(in: older, pencilTrace: pencilHold.completedTrace) {
                         replace(canvas, with: remaining, undo: PKDrawing(strokes: Array(older)))
                     } else if straighten && tool != .highlighter,
                               let straight = last.straightened() {
@@ -1653,40 +1705,20 @@ struct PaperEditor: UIViewRepresentable {
 
 
 extension PKStroke {
-    func erasingStrokes(in older: ArraySlice<PKStroke>) -> [PKStroke]? {
-        guard !older.isEmpty else { return nil }
-        let trail = pageSamples()
-        guard scratchCandidate(trail) else { return nil }
-
-        let region = renderBounds.insetBy(dx: -6, dy: -6)
-        let remaining = older.filter { stroke in
-            guard stroke.mask == nil, region.intersects(stroke.renderBounds) else { return true }
-            return !scratchCovers(stroke.pageSamples(), trail: trail, region: region)
-        }
-        return remaining.count < older.count ? remaining : nil
-    }
-
-    private func pageSamples() -> [CGPoint] {
-        let points = path.interpolatedPoints(by: .distance(4))
-        let samples = points.map { $0.location.applying(transform) }
-        guard let last = path.last?.location.applying(transform) else { return samples }
-        return samples.last == last ? samples : samples + [last]
-    }
-
     func straightened() -> PKStroke? {
         guard mask == nil, let first = path.first, let last = path.last else { return nil }
         let vector = CGPoint(x: last.location.x - first.location.x, y: last.location.y - first.location.y)
         let length = hypot(vector.x, vector.y)
-        guard length >= 65,
-              lineCandidate(path.lazy.map(\.location), from: first.location, along: vector, length: length) else {
+        guard lineCandidate(path.lazy.map(\.location), from: first.location, along: vector, length: length) else {
             return nil
         }
 
+        let end = axisAlignedLineEnd(from: first.location, to: last.location)
         let middle = path[path.count / 2]
         let samples = (0...8).map { index in
             let fraction = CGFloat(index) / 8
-            let location = CGPoint(x: first.location.x + vector.x * fraction,
-                                   y: first.location.y + vector.y * fraction)
+            let location = CGPoint(x: first.location.x + (end.x - first.location.x) * fraction,
+                                   y: first.location.y + (end.y - first.location.y) * fraction)
             return PKStrokePoint(location: location, timeOffset: last.timeOffset * Double(fraction),
                                  size: middle.size, opacity: middle.opacity, force: middle.force,
                                  azimuth: middle.azimuth, altitude: middle.altitude)
@@ -1694,52 +1726,4 @@ extension PKStroke {
         return PKStroke(ink: ink, path: PKStrokePath(controlPoints: samples, creationDate: path.creationDate),
                         transform: transform, mask: nil, randomSeed: randomSeed)
     }
-}
-
-
-func scratchCandidate(_ points: [CGPoint]) -> Bool {
-    guard let first = points.first, points.count >= 8,
-          let lowX = points.map(\.x).min(), let highX = points.map(\.x).max(),
-          let lowY = points.map(\.y).min(), let highY = points.map(\.y).max() else { return false }
-    let horizontal = highX - lowX >= highY - lowY
-    let span = max(highX - lowX, highY - lowY)
-    guard span >= 22 else { return false }
-    let threshold = span * 0.46
-    var extreme = horizontal ? first.x : first.y
-    var direction: CGFloat = 0
-    var turns = 0
-    for point in points.dropFirst() {
-        let coordinate = horizontal ? point.x : point.y
-        let delta = coordinate - extreme
-        if direction == 0 {
-            if abs(delta) < threshold { continue }
-            direction = delta > 0 ? 1 : -1
-            extreme = coordinate
-        } else if delta * direction >= 0 {
-            extreme = coordinate
-        } else if abs(delta) >= threshold {
-            turns += 1
-            direction = -direction
-            extreme = coordinate
-        }
-    }
-    return turns >= 2
-}
-
-func scratchCovers(_ target: [CGPoint], trail: [CGPoint], region: CGRect) -> Bool {
-    guard !target.isEmpty else { return false }
-    let inside = target.filter { region.contains($0) }
-    guard inside.count * 5 >= target.count * 3 else { return false }
-    var hits = 0
-    for point in inside {
-        if trail.contains(where: { sample in
-            let dx = point.x - sample.x
-            let dy = point.y - sample.y
-            return dx * dx + dy * dy <= 64
-        }) {
-            hits += 1
-            if hits >= min(2, target.count) { return true }
-        }
-    }
-    return false
 }

@@ -30,7 +30,7 @@ enum DrawingFigure: String, CaseIterable {
         guard length.isFinite, length >= 4 else { return nil }
 
         switch self {
-        case .line: return [start, end]
+        case .line: return [start, axisAlignedLineEnd(from: start, to: end)]
         case .arrow:
             let ux = dx / length
             let uy = dy / length
@@ -92,8 +92,9 @@ struct HeldShapeResize {
 
     func outline(at location: CGPoint) -> [CGPoint] {
         if let fixedStart {
-            let end = CGPoint(x: min(max(location.x, paper.minX), paper.maxX),
-                              y: min(max(location.y, paper.minY), paper.maxY))
+            let clamped = CGPoint(x: min(max(location.x, paper.minX), paper.maxX),
+                                  y: min(max(location.y, paper.minY), paper.maxY))
+            let end = axisAlignedLineEnd(from: fixedStart, to: clamped)
             return (0...8).map { index in
                 let t = CGFloat(index) / 8
                 return CGPoint(x: fixedStart.x + (end.x - fixedStart.x) * t,
@@ -137,9 +138,11 @@ func shapeOutline(_ points: [CGPoint]) -> [CGPoint]? {
     let dx = last.x - first.x, dy = last.y - first.y
     let length = hypot(dx, dy)
     if lineCandidate(points, from: first, along: CGPoint(x: dx, y: dy), length: length) {
+        let end = axisAlignedLineEnd(from: first, to: last)
         return (0...8).map { index in
             let fraction = CGFloat(index) / 8
-            return CGPoint(x: first.x + dx * fraction, y: first.y + dy * fraction)
+            return CGPoint(x: first.x + (end.x - first.x) * fraction,
+                           y: first.y + (end.y - first.y) * fraction)
         }
     }
 
@@ -151,12 +154,12 @@ func shapeOutline(_ points: [CGPoint]) -> [CGPoint]? {
     let tolerance = shortSide * 0.065
     if isClosed, let polygon = polygonCorners(points, tolerance: tolerance) {
         if polygon.count == 3 || length < rectangleShortSide(polygon) * 0.28 {
-            return polygonOutline(polygon)
+            return polygonOutline(polygon.count == 4 ? snapRectangleToAxis(polygon) : polygon)
         }
     }
     if let rectangle = openRectangleCorners(points, gap: length, shortSide: shortSide, tolerance: tolerance)
         ?? railFittedRectangle(points, gap: length) {
-        return polygonOutline(rectangle)
+        return polygonOutline(snapRectangleToAxis(rectangle))
     }
 
     // Only the rectangle-only fallbacks above accept a wider gap.
@@ -433,9 +436,40 @@ private func distance(_ first: CGPoint, _ second: CGPoint) -> CGFloat {
     hypot(first.x - second.x, first.y - second.y)
 }
 
+// Align only slight drawing drift. Lasso rotation never calls these helpers.
+private let axisSnapAngle = CGFloat.pi / 18
+
+func axisAlignedLineEnd(from start: CGPoint, to end: CGPoint) -> CGPoint {
+    let dx = abs(end.x - start.x), dy = abs(end.y - start.y)
+    let tolerance = tan(axisSnapAngle)
+    if dy <= tolerance * dx { return CGPoint(x: end.x, y: start.y) }
+    if dx <= tolerance * dy { return CGPoint(x: start.x, y: end.y) }
+    return end
+}
+
+private func snapRectangleToAxis(_ corners: [CGPoint]) -> [CGPoint] {
+    guard corners.count == 4 else { return corners }
+    let edge = delta(from: corners[0], to: corners[1])
+    let angle = atan2(edge.y, edge.x)
+    let quarterTurn = CGFloat.pi / 2
+    let offset = angle - (angle / quarterTurn).rounded() * quarterTurn
+    guard abs(offset) <= axisSnapAngle else { return corners }
+    let boundsBefore = pointBounds(corners)
+    let center = CGPoint(x: boundsBefore.midX, y: boundsBefore.midY)
+    let straighten = CGAffineTransform(translationX: -center.x, y: -center.y)
+        .concatenating(CGAffineTransform(rotationAngle: -offset))
+        .concatenating(CGAffineTransform(translationX: center.x, y: center.y))
+    let aligned = corners.map { $0.applying(straighten) }
+    let bounds = pointBounds(aligned)
+    return aligned.map { corner in
+        CGPoint(x: corner.x < bounds.midX ? bounds.minX : bounds.maxX,
+                y: corner.y < bounds.midY ? bounds.minY : bounds.maxY)
+    }
+}
+
 func lineCandidate(_ points: some Sequence<CGPoint>, from start: CGPoint, along vector: CGPoint, length: CGFloat) -> Bool {
-    guard length >= 65 else { return false }
-    let tolerance = min(12, length * 0.07)
+    guard length.isFinite, length >= 34 else { return false }
+    let tolerance = min(8, length * 0.055)
     var traveled: CGFloat = 0
     var previous = start
     for point in points {
@@ -474,6 +508,31 @@ func selectionRotation(around center: CGPoint, from anchor: CGPoint, to point: C
     return CGAffineTransform(translationX: -center.x, y: -center.y)
         .concatenating(CGAffineTransform(rotationAngle: angle))
         .concatenating(CGAffineTransform(translationX: center.x, y: center.y))
+}
+
+// Scale along the touched diagonal, with the opposite corner fixed. Keep marks
+// on-page and never reflect or collapse when dragging past the anchor.
+func selectionResize(around anchor: CGPoint, from corner: CGPoint, travel: CGPoint,
+                     content: CGRect, canvas: CGRect) -> CGAffineTransform? {
+    guard !canvas.isEmpty, !content.isNull,
+          [anchor.x, anchor.y, corner.x, corner.y, travel.x, travel.y,
+           content.minX, content.minY, content.maxX, content.maxY].allSatisfy(\.isFinite) else { return nil }
+    let diagonal = delta(from: anchor, to: corner)
+    let squaredLength = dot(diagonal, diagonal)
+    guard squaredLength > 0 else { return nil }
+    let requested = 1 + dot(diagonal, travel) / squaredLength
+    let extents = [
+        (anchor.x - content.minX, anchor.x - canvas.minX),
+        (content.maxX - anchor.x, canvas.maxX - anchor.x),
+        (anchor.y - content.minY, anchor.y - canvas.minY),
+        (content.maxY - anchor.y, canvas.maxY - anchor.y)
+    ]
+    let cap = max(1, extents.filter { $0.0 > 0 }.map { $0.1 / $0.0 }.min() ?? 1)
+    let factor = min(cap, max(0.20, requested))
+    if abs(factor - 1) < 0.0001 { return .identity }
+    return CGAffineTransform(translationX: -anchor.x, y: -anchor.y)
+        .concatenating(CGAffineTransform(scaleX: factor, y: factor))
+        .concatenating(CGAffineTransform(translationX: anchor.x, y: anchor.y))
 }
 
 struct SelectionBox {

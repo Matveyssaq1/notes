@@ -73,10 +73,52 @@ struct ShapeGeometryChecks {
         let angledLine = lineResize.outline(at: CGPoint(x: 75, y: 30))
         precondition(angledLine.first == .zero && angledLine.last == CGPoint(x: 75, y: 30))
         precondition(lineResize.outline(at: CGPoint(x: 160, y: -70)).last == CGPoint(x: 100, y: -50))
+        checkAxisAndResize()
         checkOpenRectangles()
         checkPhotographedRectangles()
         checkSelection()
         print("Shape and selection geometry checks passed")
+    }
+
+    static func checkAxisAndResize() {
+        let start = CGPoint(x: 80, y: 120)
+        let nearVertical = CGPoint(x: 85, y: 61)
+        let nearHorizontal = CGPoint(x: 31, y: 127)
+        let diagonal = CGPoint(x: 129, y: 142)
+        precondition(axisAlignedLineEnd(from: start, to: nearVertical) == CGPoint(x: 80, y: 61))
+        precondition(axisAlignedLineEnd(from: start, to: nearHorizontal) == CGPoint(x: 31, y: 120))
+        precondition(axisAlignedLineEnd(from: start, to: diagonal) == diagonal)
+        let points = (0...20).map { CGPoint(x: 50 + 0.25 * CGFloat($0), y: 120 - 3 * CGFloat($0)) }
+        precondition(shapeOutline(points)?.allSatisfy { $0.x == 50 } == true)
+        let arc = (0...20).map { CGPoint(x: CGFloat($0) * 5, y: sin(CGFloat($0) / 20 * .pi) * 14) }
+        precondition(shapeOutline(arc) == nil)
+        let rectangle = [CGPoint(x: 5, y: 10), CGPoint(x: 105, y: 10),
+                         CGPoint(x: 105, y: 65), CGPoint(x: 5, y: 65)]
+        let tilted = trail(around: rectangle).map { $0.applying(CGAffineTransform(rotationAngle: .pi / 32)) }
+        guard let aligned = shapeOutline(tilted), aligned.count == 17 else { preconditionFailure("Missing slight rectangle") }
+        precondition(aligned[0].x == aligned[4].x || aligned[0].y == aligned[4].y)
+        let turned = trail(around: rectangle).map { $0.applying(CGAffineTransform(rotationAngle: .pi / 5)) }
+        guard let preserved = shapeOutline(turned), preserved.count == 17 else { preconditionFailure("Missing deliberate rectangle") }
+        precondition(abs(preserved[0].x - preserved[4].x) > 10 && abs(preserved[0].y - preserved[4].y) > 10)
+        let anchor = CGPoint(x: 10, y: 10), corner = CGPoint(x: 50, y: 50)
+        let content = CGRect(x: 12, y: 12, width: 36, height: 36)
+        let canvas = CGRect(x: 0, y: 0, width: 70, height: 70)
+        let shrink = selectionResize(around: anchor, from: corner, travel: CGPoint(x: -20, y: -20),
+                                     content: content, canvas: canvas)!
+        precondition(anchor.applying(shrink) == anchor)
+        precondition(corner.applying(shrink) == CGPoint(x: 30, y: 30))
+        let grow = selectionResize(around: anchor, from: corner, travel: CGPoint(x: 200, y: 200),
+                                   content: content, canvas: canvas)!
+        precondition(abs(content.applying(grow).maxX - canvas.maxX) < 0.001)
+        let rotated = SelectionBox(bounds: content, canvas: canvas, zoom: 1)
+            .applying(CGAffineTransform(rotationAngle: .pi / 7))
+        let move = CGPoint(x: 1, y: 2)
+        let free = selectionResize(around: rotated.corners[0], from: rotated.corners[2], travel: move,
+                                   content: content, canvas: canvas)!
+        let edge = CGPoint(x: rotated.corners[1].x - rotated.corners[0].x,
+                           y: rotated.corners[1].y - rotated.corners[0].y)
+        let resized = CGPoint(x: free.a * edge.x, y: free.d * edge.y)
+        precondition(abs(resized.x * edge.y - resized.y * edge.x) < 0.001)
     }
 
     static func checkOpenRectangles() {
