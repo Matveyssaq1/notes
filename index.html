@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="ru"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Notes для iPad — тетрадь для Apple Pencil</title>
+<meta name="description" content="Пишите от руки, рисуйте схемы и разбирайте PDF в Notes для iPad. Исходники и инструкция по установке через Xcode на GitHub.">
+<meta name="theme-color" content="#f9f9f9" media="(prefers-color-scheme: light)"><meta name="theme-color" content="#111112" media="(prefers-color-scheme: dark)">
+<link rel="icon" href="app-icon.png" type="image/png">
+<link rel="stylesheet" href="style.css"><script defer src="notes.js"></script>
+</head><body>
+<a class="skip" href="#main">К содержанию</a>
+<header class="wrap top"><a class="brand" href="./" aria-label="На главную Notes"><picture><source media="(prefers-color-scheme: dark)" srcset="app-icon-dark.png"><img src="app-icon.png" alt="" width="38" height="38"></picture>Notes</a><nav aria-label="Разделы сайта"><a href="#features">Возможности</a><a href="#feedback">Отзывы</a><a class="nav-install" href="#install">Установка</a></nav></header>
+<main id="main">
+<section class="hero wrap" aria-labelledby="headline"><div class="herocopy">
+<div class="eyebrow"><span>Notes для iPad</span><span class="divider"></span><span>Apple Pencil</span></div>
+<h1 id="headline">Думай<br>на <em>бумаге.</em></h1>
+<p>Конспекты от руки, схемы на доске и пометки прямо в PDF. Открывай тетрадь и пиши, не переключаясь между приложениями.</p>
+<div class="actions"><a class="button primary" href="https://github.com/Matveyssaq1/notes">Репозиторий на GitHub</a><a class="button outline" href="#install">Установка на iPad</a></div>
+<p class="micro">iPadOS 17 и новее · Установка через Xcode на Mac</p>
+</div>
+<figure class="heroart" aria-label="Интерактивная иллюстрация Notes">
+<div class="window">
+<aside class="preview-rail" aria-hidden="true"><div class="rail-logo"><img src="app-icon.png" alt="" width="28" height="28"> Notes</div><div class="rail-item selected">▤ &nbsp; Библиотека</div><div class="rail-item">☆ &nbsp; Избранное</div><div class="rail-cards"><span style="--book:#467ec0">Физика</span><span style="--book:#ce8245">Задачи</span><span style="--book:#8d75ad">Схемы</span></div></aside>
+<div class="editor"><div class="editor-head"><span class="editor-title">Тетрадь по физике</span><span class="page-count">1 из 3</span></div>
+<div class="preview-tools" role="group" aria-label="Режим примера">
+<button type="button" class="demo-button" data-mode="ink" aria-pressed="true" aria-controls="sample-paper"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 19l2-6 10-10 4 4-10 10-6 2zM15 5l4 4"/></svg>Перо</button>
+<button type="button" class="demo-button" data-mode="shape" aria-pressed="false" aria-controls="sample-paper"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="5" width="16" height="14" rx="1.5"/></svg>Фигура</button>
+<button type="button" class="demo-button" data-mode="lasso" aria-pressed="false" aria-controls="sample-paper"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 17c-8-1-8-10 1-12 8-2 14 6 6 10-3 2-8 2-9 5-1 2 3 2 4 0 2-4-1-5-3-4" stroke-dasharray="2 2"/></svg>Лассо</button>
+</div>
+<div class="sample-frame">
+<svg id="sample-paper" class="sample" data-mode="ink" viewBox="0 0 560 440" role="img" aria-labelledby="sample-title">
+<title id="sample-title">Конспект о математическом маятнике</title>
+<defs><pattern id="cells" width="24" height="24" patternUnits="userSpaceOnUse"><path d="M24 0H0V24" fill="none" stroke="var(--grid)" stroke-width="1"/></pattern></defs>
+<rect width="560" height="440" fill="var(--sheet)"/><rect width="560" height="440" fill="url(#cells)"/>
+<path d="M35 0v440" fill="none" stroke="var(--margin-rule)" stroke-width="1.4"/>
+<g class="demo-scene scene-ink" fill="var(--pen)" font-family="Georgia,serif" font-style="italic">
+<text x="64" y="90" font-size="46">Маятник</text>
+<path class="draw" pathLength="1" d="M64 107q94-11 184-2" stroke="var(--pencil-accent)" stroke-width="4" stroke-linecap="round" fill="none"/>
+<text x="64" y="154" font-size="23">Малые колебания</text>
+<path class="draw" pathLength="1" d="M340 156h114m-101 0 12-10m8 10 12-10m8 10 12-10m8 10 12-10m8 10 12-10 M395 158l67 119" fill="none" stroke="var(--pen)" stroke-width="3" stroke-linecap="round"/>
+<path d="M395 160v113m0-60q15 4 24-7" fill="none" stroke="var(--pencil-accent)" stroke-width="2" stroke-dasharray="4 5"/>
+<circle cx="465" cy="280" r="13" fill="var(--pencil-accent)" stroke="var(--pen)" stroke-width="2"/>
+<text x="65" y="363" font-size="36">T = 2π √(l/g)</text><text x="382" y="350" font-size="21">l — длина нити</text>
+</g>
+<g class="demo-scene scene-shape" fill="var(--pen)" font-family="Georgia,serif" font-style="italic">
+<text x="63" y="93" font-size="41">Ровный контур</text>
+<text x="64" y="139" font-size="22">Почти ровный прямоугольник</text>
+<path d="M131 202l292 5 7 125-299 7z" fill="none" stroke="var(--pencil-accent)" stroke-width="3" stroke-dasharray="5 6" opacity=".8"/>
+<path class="draw" pathLength="1" d="M146 215H414V324H146Z" fill="none" stroke="var(--pen)" stroke-width="3.5" stroke-linejoin="round"/>
+<text x="65" y="388" font-size="23">После выравнивания</text>
+</g>
+<g class="demo-scene scene-lasso" fill="var(--pen)" font-family="Georgia,serif" font-style="italic">
+<text x="64" y="94" font-size="43">Выделение</text>
+<text x="64" y="141" font-size="22">Потяни за угол, чтобы изменить размер</text>
+<text x="170" y="275" font-size="43">T = 2π √(l/g)</text>
+<path class="draw" pathLength="1" d="M138 210H426V310H138Z" fill="none" stroke="var(--pencil-accent)" stroke-width="3" stroke-dasharray="7 6"/>
+<g fill="var(--sheet)" stroke="var(--pencil-accent)" stroke-width="3"><circle cx="138" cy="210" r="7"/><circle cx="426" cy="210" r="7"/><circle cx="138" cy="310" r="7"/><circle cx="426" cy="310" r="9"/></g>
+<path d="M432 315l32 32m-15-1 16 2-2-16" fill="none" stroke="var(--pencil-accent)" stroke-width="2.5" stroke-linecap="round"/>
+</g></svg></div>
+<p class="demo-caption" id="demo-caption" role="status">Перо: рукописный конспект и рисунок на листе в клетку.</p>
+</div></div><figcaption>Интерактивная иллюстрация, не скриншот приложения</figcaption></figure></section>
+<section class="feature-band" id="features"><div class="wrap bandinner" data-reveal>
+<div class="eyebrow light">Что можно делать</div><h2>Одна тетрадь,<br>разные способы думать.</h2>
+<div class="feature-grid">
+<article><svg viewBox="0 0 48 48" aria-hidden="true"><path d="M10 37l4-13L30 8l10 10-16 16zM14 24l10 10M26 12l10 10M10 37l8-2"/></svg><h3>Писать и рисовать</h3><p>Записывай лекции от руки, строй схемы на доске, выравнивай фигуры и масштабируй выделение лассо.</p></article>
+<article><svg viewBox="0 0 48 48" aria-hidden="true"><path d="M13 5h16l8 8v29H13zM29 5v9h8M19 22h12M19 29h10M19 36h5"/><path d="M9 10H6v32"/></svg><h3>Размечать PDF</h3><p>Импортируй задания и учебники, пиши поверх страниц и сохраняй нужные листы или всю тетрадь в PDF.</p></article>
+<article><svg viewBox="0 0 48 48" aria-hidden="true"><path d="M7 25h21m-8-8 8 8-8 8M28 10h13v30H28M32 17h4M32 34h4"/></svg><h3>Отправлять в Notion</h3><p>Храни тетради на iPad, а готовый конспект отправляй в Notion как PDF после настройки интеграции.</p></article>
+</div></div></section>
+<section class="wrap install" id="install"><div class="install-intro" data-reveal><div class="eyebrow">Установка</div><h2>От GitHub<br>до iPad.</h2><p>В релизе лежат исходники, а не установщик. Нужны Mac с Xcode 26 или новее, Apple ID и iPad на iPadOS 17 или новее.</p><a class="button primary" href="https://github.com/Matveyssaq1/notes/releases/latest">Открыть последний релиз</a></div>
+<div class="setup"><ol><li><div><h3>Скачай исходники</h3><p>Открой релиз на GitHub, скачай Source code (zip) и распакуй архив на Mac.</p></div></li><li><div><h3>Открой проект в Xcode</h3><p>В <code>Polya.xcodeproj</code> открой Signing &amp; Capabilities и выбери свою команду Apple.</p></div></li><li><div><h3>Запусти на iPad</h3><p>Подключи разблокированный iPad, выбери его как устройство и нажми Run.</p></div></li></ol><a class="textlink" href="https://github.com/Matveyssaq1/notes#установка-через-xcode">Подробная инструкция в README</a></div>
+</section>
+<section class="wrap feedback" id="feedback"><div class="feedback-inner" data-reveal><div><div class="eyebrow">Отзывы</div><h2>Что добавить<br>на следующем листе?</h2><p>Попробовал Notes? Расскажи, что удобно, а что хочется переделать. Отзывы и идеи можно читать и оставлять в обсуждениях на GitHub.</p></div><div class="feedback-actions"><a class="button primary" href="https://github.com/Matveyssaq1/notes/discussions">Отзывы на GitHub</a><a class="button outline" href="https://github.com/Matveyssaq1/notes/issues">Сообщить об ошибке</a></div></div></section>
+</main><footer class="wrap foot"><a class="brand" href="./"><img src="app-icon.png" alt="" width="28" height="28">Notes</a><p>Приложение для iPad</p><a class="textlink" href="https://github.com/Matveyssaq1/notes">GitHub</a></footer>
+</body></html>
