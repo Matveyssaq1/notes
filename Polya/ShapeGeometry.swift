@@ -30,7 +30,7 @@ enum DrawingFigure: String, CaseIterable {
         guard length.isFinite, length >= 4 else { return nil }
 
         switch self {
-        case .line: return [start, axisAlignedLineEnd(from: start, to: end)]
+        case .line: return [start, end]
         case .arrow:
             let ux = dx / length
             let uy = dy / length
@@ -62,10 +62,54 @@ enum DrawingFigure: String, CaseIterable {
     }
 }
 
+struct LineAngleSnap {
+    private(set) var angleIndex: Int?
+
+    mutating func endpoint(from start: CGPoint, to point: CGPoint, inside paper: CGRect,
+                           minimumLength: CGFloat) -> CGPoint {
+        let dx = point.x - start.x
+        let dy = point.y - start.y
+        let length = hypot(dx, dy)
+        let previous = angleIndex
+        guard length >= minimumLength else {
+            angleIndex = nil
+            return point
+        }
+
+        let step = CGFloat.pi / 4
+        let angle = atan2(dy, dx)
+        let nearest = Int((angle / step).rounded())
+        func deviation(from index: Int) -> CGFloat {
+            let delta = angle - CGFloat(index) * step
+            return abs(atan2(sin(delta), cos(delta)))
+        }
+        if let previous, deviation(from: previous) <= .pi / 60 {
+            angleIndex = previous
+        } else {
+            angleIndex = deviation(from: nearest) <= .pi / 90 ? (nearest + 8) % 8 : nil
+        }
+        guard let angleIndex else { return point }
+
+        let target = CGFloat(angleIndex) * step
+        let u = cos(target)
+        let v = sin(target)
+        var distance = length
+        // Trim along the locked direction at paper edges without changing the angle.
+        if abs(u) > 0.0001 {
+            distance = min(distance, ((u > 0 ? paper.maxX : paper.minX) - start.x) / u)
+        }
+        if abs(v) > 0.0001 {
+            distance = min(distance, ((v > 0 ? paper.maxY : paper.minY) - start.y) / v)
+        }
+        distance = max(0, distance)
+        return CGPoint(x: start.x + u * distance, y: start.y + v * distance)
+    }
+}
+
 struct HeldShapeResize {
     private let outline: [CGPoint]
     private let paper: CGRect
-    private let fixedStart: CGPoint?
+    let fixedStart: CGPoint?
     private let center: CGPoint
     private let referenceRadius: CGFloat
     private let responseRadius: CGFloat
@@ -92,9 +136,8 @@ struct HeldShapeResize {
 
     func outline(at location: CGPoint) -> [CGPoint] {
         if let fixedStart {
-            let clamped = CGPoint(x: min(max(location.x, paper.minX), paper.maxX),
-                                  y: min(max(location.y, paper.minY), paper.maxY))
-            let end = axisAlignedLineEnd(from: fixedStart, to: clamped)
+            let end = CGPoint(x: min(max(location.x, paper.minX), paper.maxX),
+                              y: min(max(location.y, paper.minY), paper.maxY))
             return (0...8).map { index in
                 let t = CGFloat(index) / 8
                 return CGPoint(x: fixedStart.x + (end.x - fixedStart.x) * t,

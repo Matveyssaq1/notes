@@ -73,11 +73,42 @@ struct ShapeGeometryChecks {
         let angledLine = lineResize.outline(at: CGPoint(x: 75, y: 30))
         precondition(angledLine.first == .zero && angledLine.last == CGPoint(x: 75, y: 30))
         precondition(lineResize.outline(at: CGPoint(x: 160, y: -70)).last == CGPoint(x: 100, y: -50))
+        checkLineAngles()
         checkAxisAndResize()
         checkOpenRectangles()
         checkPhotographedRectangles()
         checkSelection()
         print("Shape and selection geometry checks passed")
+    }
+
+    static func checkLineAngles() {
+        let paper = CGRect(x: -100, y: -100, width: 200, height: 200)
+        func point(_ degrees: CGFloat, distance: CGFloat = 60) -> CGPoint {
+            let angle = degrees * .pi / 180
+            return CGPoint(x: distance * cos(angle), y: distance * sin(angle))
+        }
+        func near(_ a: CGPoint, _ b: CGPoint) -> Bool {
+            hypot(a.x - b.x, a.y - b.y) < 0.001
+        }
+
+        for degrees in stride(from: CGFloat(0), through: 360, by: 45) {
+            for side: CGFloat in [-1, 1] {
+                var snap = LineAngleSnap()
+                let nearAngle = point(degrees + side * 1.5)
+                let pastEntry = point(degrees + side * 2.5)
+                let pastRelease = point(degrees + side * 3.5)
+                let target = point(degrees)
+                precondition(snap.endpoint(from: .zero, to: pastEntry, inside: paper, minimumLength: 15) == pastEntry)
+                precondition(near(snap.endpoint(from: .zero, to: nearAngle, inside: paper, minimumLength: 15), target))
+                precondition(near(snap.endpoint(from: .zero, to: pastEntry, inside: paper, minimumLength: 15), target))
+                precondition(snap.endpoint(from: .zero, to: pastRelease, inside: paper, minimumLength: 15) == pastRelease)
+            }
+        }
+        var snap = LineAngleSnap()
+        let short = point(4, distance: 10)
+        precondition(snap.endpoint(from: .zero, to: short, inside: paper, minimumLength: 15) == short)
+        let corner = snap.endpoint(from: .zero, to: point(44, distance: 300), inside: paper, minimumLength: 15)
+        precondition(near(corner, CGPoint(x: 100, y: 100)))
     }
 
     static func checkAxisAndResize() {

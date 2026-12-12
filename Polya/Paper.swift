@@ -367,6 +367,14 @@ func figureStroke(outline: [CGPoint], ink: UIColor, width: CGFloat) -> PKStroke 
                     path: PKStrokePath(controlPoints: samples, creationDate: .now))
 }
 
+private func lineAlignmentFeedback(on canvas: UIView, at point: CGPoint, generator: inout UIFeedbackGenerator?) {
+    if #available(iOS 17.5, *) {
+        let feedback = (generator as? UICanvasFeedbackGenerator) ?? UICanvasFeedbackGenerator(view: canvas)
+        generator = feedback
+        feedback.alignmentOccurred(at: point)
+    }
+}
+
 private final class FigureGesture: UIGestureRecognizer, UIEditMenuInteractionDelegate {
     var figure: DrawingFigure = .rectangle
     var ink: UIColor = .black
@@ -392,6 +400,7 @@ private final class FigureGesture: UIGestureRecognizer, UIEditMenuInteractionDel
     private var edit = Edit.idle
     private var start = CGPoint.zero
     private var maximumTravel: CGFloat = 0
+    private var lineSnap = LineAngleSnap()
     private var trace: [CGPoint] = []
     private var selection: Selection?
     private var dragSnapshot: Selection?
@@ -441,6 +450,7 @@ private final class FigureGesture: UIGestureRecognizer, UIEditMenuInteractionDel
         drawingDidChange(canvas.drawing)
         start = touch.preciseLocation(in: canvas)
         maximumTravel = 0
+        lineSnap = LineAngleSnap()
         let zoom = screenScale(of: canvas)
         if usesLasso, let selection, let handle = resizeHandle(for: selection.box, on: canvas),
            hypot(start.x - handle.point.x, start.y - handle.point.y) <= 16 / zoom {
@@ -478,7 +488,7 @@ private final class FigureGesture: UIGestureRecognizer, UIEditMenuInteractionDel
             drawTrace()
         case .figure:
             if maximumTravel >= 5 { clearSelection() }
-            drawFigure(maximumTravel >= 5 ? points(at: location, in: canvas) : nil)
+            drawFigure(maximumTravel >= 5 ? points(at: location, in: canvas, zoom: zoom) : nil)
         case .move, .rotate, .resize:
             if maximumTravel >= 5 { updateTransform(at: location, in: canvas) }
         case .idle: return
@@ -507,7 +517,7 @@ private final class FigureGesture: UIGestureRecognizer, UIEditMenuInteractionDel
             }
         case .figure:
             if maximumTravel >= 5 {
-                if let outline = points(at: location, in: canvas) {
+                if let outline = points(at: location, in: canvas, zoom: zoom) {
                     let strokes = canvas.drawing.strokes
                     let drawing = PKDrawing(strokes: strokes + [figureStroke(outline: outline, ink: ink, width: width)])
                     didCommit?(canvas, drawing)
@@ -659,10 +669,13 @@ private final class FigureGesture: UIGestureRecognizer, UIEditMenuInteractionDel
         preview.path = path
     }
 
-    private func points(at location: CGPoint, in canvas: UIView) -> [CGPoint]? {
+    private func points(at location: CGPoint, in canvas: UIView, zoom: CGFloat) -> [CGPoint]? {
         let bounds = canvas.bounds.insetBy(dx: width / 2, dy: width / 2)
-        let end = CGPoint(x: min(max(location.x, bounds.minX), bounds.maxX),
-                          y: min(max(location.y, bounds.minY), bounds.maxY))
+        let target = figure == .line
+            ? lineSnap.endpoint(from: start, to: location, inside: bounds, minimumLength: 15 / zoom)
+            : location
+        let end = CGPoint(x: min(max(target.x, bounds.minX), bounds.maxX),
+                          y: min(max(target.y, bounds.minY), bounds.maxY))
         return figure.outline(from: start, to: end)
     }
 
@@ -824,6 +837,8 @@ private final class PencilHold: UIGestureRecognizer {
     private var original = PKDrawing()
     private var hold: Task<Void, Never>?
     private var resize: HeldShapeResize?
+    private var lineSnap = LineAngleSnap()
+    private var lineFeedback: UIFeedbackGenerator?
     private var trail = CGRect.null
     private var previewRegion = CGRect.null
     private var previewGeneration = UUID()
@@ -857,7 +872,7 @@ private final class PencilHold: UIGestureRecognizer {
 
         if let resize {
             trail = trail.union(pointBounds(samples))
-            drawPreview(resize.outline(at: location), on: canvas, zoom: zoom)
+            drawPreview(resizedOutline(resize, at: location, on: canvas, zoom: zoom), on: canvas, zoom: zoom)
             return
         }
 
@@ -885,7 +900,8 @@ private final class PencilHold: UIGestureRecognizer {
         if let resize, let canvas = view as? WritingCanvas, let touch = touches.first,
            let tool = canvas.tool as? PKInkingTool {
             let location = touch.preciseLocation(in: canvas)
-            let outline = resize.outline(at: location)
+            let zoom = max(0.01, canvas.convert(CGRect(x: 0, y: 0, width: 1, height: 1), to: canvas.window).width)
+            let outline = resizedOutline(resize, at: location, on: canvas, zoom: zoom)
             let size = CGSize(width: tool.width, height: tool.width)
             let points = outline.enumerated().map { index, point in
                 PKStrokePoint(location: point, timeOffset: Double(index) / 120, size: size,
@@ -926,6 +942,7 @@ private final class PencilHold: UIGestureRecognizer {
     func clearPreview() {
         if resize != nil { view?.layer.mask = nil }
         resize = nil
+        lineSnap = LineAngleSnap()
         shape = nil
         previewGeneration = UUID()
         previewRegion = .null
@@ -953,7 +970,23 @@ private final class PencilHold: UIGestureRecognizer {
         outlineLayer.lineJoin = .round
         outlineLayer.frame = canvas.convert(canvas.bounds, to: sheet)
         sheet.layer.addSublayer(outlineLayer)
-        drawPreview(outline, on: canvas, zoom: zoom)
+        if let resize {
+            drawPreview(resizedOutline(resize, at: anchor, on: canvas, zoom: zoom),
+                        on: canvas, zoom: zoom)
+            if resize.fixedStart != nil {
+                lineAlignmentFeedback(on: canvas, at: anchor, generator: &lineFeedback)
+            }
+        }
+    }
+
+    private func resizedOutline(_ resize: HeldShapeResize, at location: CGPoint, on canvas: WritingCanvas,
+                                zoom: CGFloat) -> [CGPoint] {
+        guard let start = resize.fixedStart else { return resize.outline(at: location) }
+        let inset = outlineLayer.lineWidth / 2
+        let snapped = lineSnap.endpoint(from: start, to: location,
+                                        inside: canvas.bounds.insetBy(dx: inset, dy: inset),
+                                        minimumLength: 15 / zoom)
+        return resize.outline(at: snapped)
     }
 
     private func drawPreview(_ outline: [CGPoint], on canvas: WritingCanvas, zoom: CGFloat) {
@@ -1084,14 +1117,13 @@ struct NotebookViewport<Page: View>: UIViewControllerRepresentable {
     let request: NotebookScrollRequest?
     let didShowPage: (UUID) -> Void
     let didPullPastEnd: () -> Void
-    let didChangeZoom: (Bool) -> Void
     @ViewBuilder let content: (UUID) -> Page
 
     func makeUIViewController(context: Context) -> Controller { Controller() }
 
     func updateUIViewController(_ controller: Controller, context: Context) {
         controller.update(pages: pages, initialPage: initialPage, request: request,
-                          didShowPage: didShowPage, didPullPastEnd: didPullPastEnd, didChangeZoom: didChangeZoom, content: content)
+                          didShowPage: didShowPage, didPullPastEnd: didPullPastEnd, content: content)
     }
 
     final class Controller: UIViewController, UIScrollViewDelegate {
@@ -1108,8 +1140,6 @@ struct NotebookViewport<Page: View>: UIViewControllerRepresentable {
         private var content: ((UUID) -> Page)?
         private var didShowPage: ((UUID) -> Void)?
         private var didPullPastEnd: (() -> Void)?
-        private var didChangeZoom: ((Bool) -> Void)?
-        private var isZoomed = false
         private var visiblePage: UUID?
         private var viewportSize = CGSize.zero
         private var initialPage: UUID?
@@ -1162,11 +1192,10 @@ struct NotebookViewport<Page: View>: UIViewControllerRepresentable {
 
         func update(pages: [UUID], initialPage: UUID?, request: NotebookScrollRequest?,
                     didShowPage: @escaping (UUID) -> Void, didPullPastEnd: @escaping () -> Void,
-                    didChangeZoom: @escaping (Bool) -> Void, content: @escaping (UUID) -> Page) {
+                    content: @escaping (UUID) -> Page) {
             self.content = content
             self.didShowPage = didShowPage
             self.didPullPastEnd = didPullPastEnd
-            self.didChangeZoom = didChangeZoom
             if viewportSize == .zero { self.initialPage = initialPage }
             if let request, request.id != processedRequest { pendingRequest = request }
 
@@ -1201,8 +1230,9 @@ struct NotebookViewport<Page: View>: UIViewControllerRepresentable {
                                     y: (scroll.contentOffset.y + previous.height / 2) / oldScale)
             viewportSize = size
             updateStackSize()
-            // Opening space above a zoomed page must not move the pinch's minimum scale.
-            if previous == .zero || (!isZoomed && pinchScale == nil) || size.width != previous.width {
+            // Keep the zoom baseline during a pinch or while an enlarged page is visible.
+            let wasZoomed = oldScale > scroll.minimumZoomScale * 1.01
+            if previous == .zero || (!wasZoomed && pinchScale == nil) || size.width != previous.width {
                 scroll.minimumZoomScale = min(1, max(1, size.width) / paperStack.bounds.width,
                                               max(1, size.height) / stride)
             }
@@ -1218,7 +1248,6 @@ struct NotebookViewport<Page: View>: UIViewControllerRepresentable {
                 scroll.setContentOffset(clamped(target), animated: false)
             }
             isLayingOut = false
-            reportZoom()
             updateVisiblePages()
             processRequest()
         }
@@ -1293,17 +1322,6 @@ struct NotebookViewport<Page: View>: UIViewControllerRepresentable {
         func scrollViewDidZoom(_ scrollView: UIScrollView) {
             centerStack()
             updateVisiblePages()
-            if !isLayingOut { reportZoom() }
-        }
-
-        private func reportZoom() {
-            let zoomed = scroll.zoomScale > scroll.minimumZoomScale * 1.01
-            guard zoomed != isZoomed else { return }
-            isZoomed = zoomed
-            DispatchQueue.main.async { [weak self] in
-                guard let self, self.isZoomed == zoomed else { return }
-                self.didChangeZoom?(zoomed)
-            }
         }
 
         func scrollViewDidEndZooming(_ scrollView: UIScrollView, with view: UIView?, atScale scale: CGFloat) {
@@ -1505,6 +1523,7 @@ final class PaperScrollView: UIScrollView, UIScrollViewDelegate {
 
 struct PaperEditor: UIViewRepresentable {
     let drawing: PKDrawing
+    let externalRevision: Int
     var text = ""
     let tool: WritingTool
     let figure: DrawingFigure
@@ -1542,6 +1561,8 @@ struct PaperEditor: UIViewRepresentable {
         private var pendingStroke: (count: Int, tool: WritingTool)?
         private var isReplacing = false
         private var renderingShape = false
+        fileprivate var externalRevision = 0
+        private var externalDrawing: PKDrawing?
 
         init(didChange: @escaping (PKDrawing) -> Void) { self.didChange = didChange }
 
@@ -1556,6 +1577,10 @@ struct PaperEditor: UIViewRepresentable {
 
         func canvasViewDrawingDidChange(_ canvasView: PKCanvasView) {
             guard !isReplacing, !strokeEraser.isErasing, !figureGesture.isTransforming else { return }
+            if let externalDrawing {
+                if externalDrawing == canvasView.drawing { return }
+                self.externalDrawing = nil
+            }
             figureGesture.drawingDidChange(canvasView.drawing)
             let strokes = canvasView.drawing.strokes
             if let pendingStroke, strokes.count > pendingStroke.count {
@@ -1587,6 +1612,17 @@ struct PaperEditor: UIViewRepresentable {
             }
         }
 
+        fileprivate func applyExternalDrawing(_ drawing: PKDrawing, revision: Int, to canvas: WritingCanvas) {
+            guard revision != externalRevision else { return }
+            externalRevision = revision
+            guard drawing != canvas.drawing else { return }
+            pendingStroke = nil
+            figureGesture.drawingDidChange(drawing)
+            externalDrawing = drawing
+            canvas.undoManager?.removeAllActions()
+            canvas.drawing = drawing
+        }
+
         fileprivate func commitFigureEdit(_ drawing: PKDrawing, to canvas: WritingCanvas) {
             pendingStroke = nil
             if drawing != canvas.drawing {
@@ -1615,6 +1651,7 @@ struct PaperEditor: UIViewRepresentable {
     func makeUIView(context: Context) -> PaperScrollView {
         let view = PaperScrollView(board: board)
         view.canvas.drawing = drawing
+        context.coordinator.externalRevision = externalRevision
         view.canvas.delegate = context.coordinator
         let strokeEraser = context.coordinator.strokeEraser
         strokeEraser.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.pencil.rawValue)]
@@ -1657,6 +1694,7 @@ struct PaperEditor: UIViewRepresentable {
         coordinator.didChange = didChange
         coordinator.pencilHold.didTouchPencil = onPencilTouch
         coordinator.onFingerTap = onFingerTap
+        coordinator.applyExternalDrawing(drawing, revision: externalRevision, to: view.canvas)
         coordinator.straighten = straighten
         coordinator.scratchErase = scratchErase
         coordinator.ruler = ruler

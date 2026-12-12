@@ -201,14 +201,24 @@ private enum ExportFormat: String, CaseIterable, Identifiable {
     }
 }
 
+private enum NotesWindow {
+    static let library = "notes-library"
+    static let notebook = "notes-notebook"
+}
+
 @main
 struct PolyaApp: App {
     @StateObject private var library = Library()
     @AppStorage("notesAppearance") private var appearance = AppAppearance.system
 
     var body: some Scene {
-        WindowGroup {
+        WindowGroup(id: NotesWindow.library) {
             LibraryView(library: library)
+                .tint(PolyaColors.accent)
+                .preferredColorScheme(appearance.scheme)
+        }
+        WindowGroup(id: NotesWindow.notebook, for: UUID.self) { $notebook in
+            LibraryView(library: library, initialBook: notebook)
                 .tint(PolyaColors.accent)
                 .preferredColorScheme(appearance.scheme)
         }
@@ -222,6 +232,11 @@ private struct LibraryView: View {
     @State private var path: [UUID] = []
     @State private var openBooks: [UUID] = []
     @State private var positions: [UUID: UUID] = [:]
+
+    init(library: Library, initialBook: UUID? = nil) {
+        self.library = library
+        _path = State(initialValue: initialBook.map { [$0] } ?? [])
+    }
 
     var body: some View {
         NavigationStack(path: $path) {
@@ -322,6 +337,8 @@ private struct Shelf: View {
     @State private var importing = false
     @AppStorage("libraryFavorites") private var favoritesRaw = ""
     @Environment(\.horizontalSizeClass) private var horizontalSize
+    @Environment(\.supportsMultipleWindows) private var supportsMultipleWindows
+    @Environment(\.openWindow) private var openWindow
     @State private var favoritesOnly = false
     @AppStorage("libraryLayout") private var layout = LibraryLayout.grid
     @AppStorage("libraryFilter") private var filter = LibraryFilter.all
@@ -474,6 +491,11 @@ private struct Shelf: View {
                     }
                     .labelStyle(.iconOnly)
                     Menu("Настройки", systemImage: "ellipsis.circle") {
+                        if supportsMultipleWindows {
+                            Button("Новое окно", systemImage: "macwindow.badge.plus") {
+                                openWindow(id: NotesWindow.library)
+                            }
+                        }
                         AppearanceMenu()
                         Button("Настройки Notion", systemImage: "gearshape") { notion = true }
                     }
@@ -681,6 +703,11 @@ private struct Shelf: View {
                 shelfItem(book.title, added: book.created,
                           symbol: book.board ? "rectangle.dashed" : "book.closed",
                           id: book.id, book: book) {
+                    if supportsMultipleWindows {
+                        Button("Открыть в новом окне", systemImage: "macwindow.badge.plus") {
+                            openWindow(id: NotesWindow.notebook, value: book.id)
+                        }
+                    }
                     Button("Выбрать несколько", systemImage: "checkmark.circle") {
                         selectedBooks = [book.id]
                         isSelecting = true
@@ -1322,8 +1349,35 @@ private struct PageBrowserSheet<Content: View>: View {
     }
 }
 
+private enum ToolbarEdge: String, CaseIterable {
+    case top, bottom, leading, trailing
+
+    var isVertical: Bool { self == .leading || self == .trailing }
+
+    var popoverEdge: Edge {
+        switch self {
+        case .top: .top
+        case .bottom: .bottom
+        case .leading: .leading
+        case .trailing: .trailing
+        }
+    }
+
+    func distance(from point: CGPoint, in size: CGSize) -> CGFloat {
+        switch self {
+        case .top: point.y
+        case .bottom: size.height - point.y
+        case .leading: point.x
+        case .trailing: size.width - point.x
+        }
+    }
+}
+
 private struct NotebookView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.supportsMultipleWindows) private var supportsMultipleWindows
+    @Environment(\.openWindow) private var openWindow
+    @State private var drawingSource = UUID()
     @ObservedObject var library: Library
     let book: Notebook
     let dark: Bool
@@ -1335,7 +1389,16 @@ private struct NotebookView: View {
     let closeTab: (UUID) -> Void
     @State private var writingMode = false
     @State private var hidesWritingToolbar = false
-    @State private var pageIsZoomed = false
+    @AppStorage("notesWritingToolbarEdge") private var toolbarEdge = ToolbarEdge.top
+    @GestureState private var toolbarDrag: CGSize?
+    private static let toolbarSpace = "writing-toolbar-dock"
+    private static let toolbarButtonSize: CGFloat = 42
+    private static let toolbarHandleLength: CGFloat = 26
+    private static let toolbarInset: CGFloat = 6
+    private static let toolbarThickness: CGFloat = 48
+    private static let headerHeight: CGFloat = 56
+    private static let headerButtonSize: CGFloat = 44
+    private static let headerTabsWidth: CGFloat = 104
     @State private var pageBrowser: PageBrowserMode?
     @State private var showsPageSidebar = false
     @GestureState private var pageReordering = false
@@ -1425,19 +1488,9 @@ private struct NotebookView: View {
         }
     }
 
-    private var editorScreen: some View {
+    private var editorSurface: some View {
         VStack(spacing: 0) {
-            Group {
-                if !focusMode && !pageIsZoomed {
-                    VStack(spacing: 0) {
-                        if !writingMode { tabBar.transition(.opacity) }
-                        writingToolbar
-                    }
-                    .transition(.opacity)
-                    .animation(editorMotion, value: writingMode)
-                }
-            }
-            .animation(editorMotion, value: focusMode)
+            Color.clear.frame(height: Self.headerHeight)
             if !unsaved.isEmpty {
                 Button("Повторить сохранение", systemImage: "exclamationmark.triangle") { _ = flush() }
                     .padding(8)
@@ -1459,95 +1512,41 @@ private struct NotebookView: View {
                         pages
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                             .overlay(alignment: .bottomTrailing) {
-                                pageNavigation.padding(8).padding(.bottom, 12)
+                                positionedPageNavigation
                             }
                     }
                     .animation(editorMotion, value: sidebarVisible)
                 }
             }
-        }
-        .overlay(alignment: .top) {
-            if pageIsZoomed && !focusMode {
-                writingToolbar.padding(.top, 76)
+            if !hidesWritingToolbar && toolbarEdge == .bottom {
+                Color.clear.frame(height: Self.toolbarThickness + Self.toolbarInset + 14)
             }
-        }
-        .overlay(alignment: .topTrailing) {
-            Group {
-                if focusMode {
-                    Button("Выйти из полноэкранного режима", systemImage: "arrow.down.right.and.arrow.up.left") {
-                        focusMode = false
-                    }
-                    .labelStyle(.iconOnly)
-                    .frame(width: 44, height: 44)
-                    .background(.regularMaterial, in: Circle())
-                    .padding(12)
-                    .keyboardShortcut(.cancelAction)
-                    .transition(.opacity)
-                }
-            }
-            .animation(editorMotion, value: focusMode)
         }
         .overlay {
             contextualToolbar(at: lastPencilPaletteAnchor, isVisible: pencilPalette != nil)
         }
+        .overlay {
+            dockedWritingToolbar
+        }
+        .overlay(alignment: .top) {
+            GeometryReader { geometry in
+                editorHeader(width: geometry.size.width)
+            }
+            .frame(height: Self.headerHeight)
+        }
+        .animation(editorMotion, value: focusMode)
+        .animation(editorMotion, value: writingMode)
+        .animation(editorMotion, value: hidesWritingToolbar)
+    }
+
+    private var editorScreen: some View {
+        editorSurface
         .onChange(of: activePage) { _, _ in pencilPalette = nil }
-        .toolbar(focusMode ? .hidden : .visible, for: .navigationBar)
-        .toolbarBackground(pageIsZoomed ? .hidden : .automatic, for: .navigationBar)
+        .toolbar(.hidden, for: .navigationBar)
         .persistentSystemOverlays(.hidden)
         .statusBarHidden(focusMode)
         .background { PolyaColors.desk.ignoresSafeArea() }
-        .ignoresSafeArea(.container, edges: focusMode || pageIsZoomed ? [.top, .bottom] : .bottom)
-        .navigationBarTitleDisplayMode(.inline)
-        .navigationBarBackButtonHidden(!unsaved.isEmpty)
-        .toolbar {
-            if !book.board {
-                ToolbarItem(placement: .topBarLeading) {
-                    pageSidebarToggle
-                }
-            }
-            ToolbarItemGroup(placement: .topBarTrailing) {
-                Button("Аудиозаписи", systemImage: audio.recording ? "waveform.circle.fill" : "waveform") {
-                    showAudio = true
-                }.labelStyle(.iconOnly)
-                Button("На весь экран", systemImage: "arrow.up.left.and.arrow.down.right") {
-                    hidesWritingToolbar = false
-                    focusMode = true
-                }
-                Menu("Действия", systemImage: "ellipsis.circle") {
-                    AppearanceMenu()
-                    if hidesWritingToolbar {
-                        Button("Показать инструменты", systemImage: "pencil.tip") { hidesWritingToolbar = false }
-                    }
-                    Button(writingMode ? "Показать вкладки" : "Скрыть вкладки", systemImage: "rectangle.on.rectangle") {
-                        writingMode.toggle()
-                    }
-                    Button("Переименовать", systemImage: "square.and.pencil") { name = book.title; renaming = true }
-                    Menu("Разметка бумаги", systemImage: "square.grid.3x3") {
-                        ForEach(PaperStyle.allCases, id: \.self) { kind in
-                            Button(kind.rawValue, systemImage: style == kind ? "checkmark" : "square") {
-                                library.setPaper(kind, for: book.id)
-                            }
-                        }
-                    }
-                    Button("Текст на листе", systemImage: "textformat") {
-                        guard let page = activePage else { return }
-                        textDraft = book.pageText?[page] ?? ""
-                        textPage = page
-                    }.disabled(book.board)
-                    Button(recognizing ? "Распознавание…" : "Распознать текст листа", systemImage: "text.viewfinder") { recognizePage() }
-                        .disabled(recognizing || book.board)
-                    Button("Экспорт…", systemImage: "square.and.arrow.up") {
-                        guard flush() else { return }
-                        exportSheet = true
-                    }
-                    Button("Отправить в Notion", systemImage: "arrow.up.right.square") { sendToNotion() }
-                        .disabled(exporting || !unsaved.isEmpty)
-                    if exporting { Text("Отправка…") }
-                    if let notionURL { Link("Открыть в Notion", destination: notionURL) }
-                    Button("Настройки Notion", systemImage: "gearshape") { settings = true }
-                }
-            }
-        }
+        .ignoresSafeArea(.container, edges: focusMode ? [.top, .bottom] : .bottom)
         .alert("Переименовать", isPresented: $renaming) {
             TextField("Название", text: $name)
             Button("Отмена", role: .cancel) {}
@@ -1627,20 +1626,101 @@ private struct NotebookView: View {
         } message: { Text(exportError ?? "") }
     }
 
-    private var writingToolbar: some View {
-        header
-            // Hiding tools should not move the canvas under the Pencil.
-            .opacity(hidesWritingToolbar ? 0 : 1)
-            .offset(y: hidesWritingToolbar && !reduceMotion ? -8 : 0)
-            .allowsHitTesting(!hidesWritingToolbar)
-            .accessibilityHidden(hidesWritingToolbar)
-            .animation(editorMotion, value: hidesWritingToolbar)
+    private var toggleWritingToolbar: some View {
+        Button(hidesWritingToolbar ? "Показать инструменты" : "Скрыть инструменты",
+               systemImage: "pencil.tip") {
+            hidesWritingToolbar.toggle()
+            if hidesWritingToolbar {
+                paletteTool = nil
+                paletteOpen = false
+                toolsOpen = false
+                pencilPalette = nil
+            }
+        }
+    }
+
+    private var dockedWritingToolbar: some View {
+        GeometryReader { geometry in
+            let size = geometry.size
+            let vertical = toolbarEdge.isVertical
+            let thickness = Self.toolbarThickness
+            let inset = Self.toolbarInset
+            let headerLeading = headerLeadingWidth(at: size.width) + inset * 2
+            let headerTrailing = Self.headerButtonSize * 2 + inset * 2
+            let bottom = max(14, geometry.safeAreaInsets.bottom)
+            let available = vertical ? size.height - Self.headerHeight - bottom
+                : toolbarEdge == .top ? size.width - headerLeading - headerTrailing
+                : size.width - inset * 2
+            let controls = CGFloat(pinned.count + 5) * Self.toolbarButtonSize
+                + CGFloat(pinned.count + 4) * 2
+            let length = max(1, min(controls, available - Self.toolbarHandleLength - 8))
+            let panelLength = length + Self.toolbarHandleLength + 8
+            let topCenterX = (headerLeading + size.width - headerTrailing) / 2
+            let dock = toolbarCenter(in: size, topCenterX: topCenterX, bottom: bottom)
+            let x = toolbarPosition(dock.x + (toolbarDrag?.width ?? 0),
+                                    extent: vertical ? thickness : panelLength, limit: size.width)
+            let y = toolbarPosition(dock.y + (toolbarDrag?.height ?? 0),
+                                    extent: vertical ? panelLength : thickness, limit: size.height)
+            let snap = reduceMotion ? nil : Animation.spring(response: 0.33, dampingFraction: 0.82)
+            writingToolbar(for: toolbarEdge, length: length, in: size)
+                .opacity(hidesWritingToolbar ? 0 : 1)
+                .offset(y: hidesWritingToolbar && !reduceMotion ? -10 : 0)
+                .allowsHitTesting(!hidesWritingToolbar)
+                .accessibilityHidden(hidesWritingToolbar)
+                .position(x: x, y: y)
+                .animation(snap, value: toolbarDrag == nil)
+                .animation(snap, value: toolbarEdge)
+                .animation(editorMotion, value: hidesWritingToolbar)
+        }
+        .coordinateSpace(name: Self.toolbarSpace)
+        .animation(reduceMotion ? nil : .spring(response: 0.33, dampingFraction: 0.82), value: toolbarEdge)
+    }
+
+    private func toolbarCenter(in size: CGSize, topCenterX: CGFloat, bottom: CGFloat) -> CGPoint {
+        let half = Self.toolbarThickness / 2
+        let midY = (Self.headerHeight + size.height - bottom) / 2
+        switch toolbarEdge {
+        case .top: return CGPoint(x: topCenterX, y: Self.headerHeight / 2)
+        case .bottom: return CGPoint(x: size.width / 2, y: size.height - bottom - half)
+        case .leading: return CGPoint(x: Self.toolbarInset + half, y: midY)
+        case .trailing: return CGPoint(x: size.width - Self.toolbarInset - half, y: midY)
+        }
+    }
+
+    private func toolbarPosition(_ position: CGFloat, extent: CGFloat, limit: CGFloat) -> CGFloat {
+        let half = min(extent, limit) / 2
+        return min(max(position, half), limit - half)
+    }
+
+    private func toolbarHandle(vertical: Bool, in size: CGSize) -> some View {
+        Capsule()
+            .fill(.secondary.opacity(0.65))
+            .frame(width: vertical ? 18 : 4, height: vertical ? 4 : 18)
+            .frame(width: vertical ? Self.toolbarButtonSize : Self.toolbarHandleLength,
+                   height: vertical ? Self.toolbarHandleLength : Self.toolbarButtonSize)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 4, coordinateSpace: .named(Self.toolbarSpace))
+                    .updating($toolbarDrag) { value, offset, _ in offset = value.translation }
+                    .onEnded { value in
+                        if let edge = ToolbarEdge.allCases.min(by: {
+                            $0.distance(from: value.location, in: size) < $1.distance(from: value.location, in: size)
+                        }) {
+                            toolbarEdge = edge
+                        }
+                    }
+            )
+            .accessibilityLabel("Переместить панель инструментов")
+            .accessibilityAction(named: Text("Закрепить сверху")) { toolbarEdge = .top }
+            .accessibilityAction(named: Text("Закрепить снизу")) { toolbarEdge = .bottom }
+            .accessibilityAction(named: Text("Закрепить слева")) { toolbarEdge = .leading }
+            .accessibilityAction(named: Text("Закрепить справа")) { toolbarEdge = .trailing }
     }
 
     private var pages: some View {
         NotebookViewport(pages: book.pages, initialPage: position, request: pageJump, didShowPage: { page in
             if position != page { position = page }
-        }, didPullPastEnd: appendPage, didChangeZoom: { pageIsZoomed = $0 }) { page in
+        }, didPullPastEnd: appendPage) { page in
             editor(page)
         }
     }
@@ -1652,7 +1732,7 @@ private struct NotebookView: View {
     }
 
     private func editor(_ id: UUID) -> some View {
-        StoredPage(library: library, id: id, text: book.pageText?[id] ?? "", tool: tool, figure: figure,
+        StoredPage(library: library, id: id, drawingSource: drawingSource, text: book.pageText?[id] ?? "", tool: tool, figure: figure,
                    eraserMode: eraserMode, dark: dark, style: style,
                    ink: uiInk, neutralInk: neutralInk, width: toolWidth(tool).wrappedValue,
                    ruler: ruler && id == activePage, straighten: straighten, scratchErase: scratchErase,
@@ -1660,17 +1740,10 @@ private struct NotebookView: View {
             pencilPalette = nil
             paletteTool = nil
             paletteOpen = false
-            guard !focusMode, !hidesWritingToolbar else { return }
-            hidesWritingToolbar = true
         }, onFingerTap: {
-            if pencilPalette != nil {
-                pencilPalette = nil
-                return
-            }
-            guard !focusMode else { return }
+            pencilPalette = nil
             paletteTool = nil
             paletteOpen = false
-            hidesWritingToolbar.toggle()
         }, didChange: { changed in
             unsaved[id] = changed
             _ = flush()
@@ -1679,44 +1752,157 @@ private struct NotebookView: View {
         })
     }
 
-    private var tabBar: some View {
-        HStack(spacing: 8) {
-            Button("Открыть библиотеку", systemImage: "books.vertical") {
-                if flush() { showLibrary() }
-            }
-            .labelStyle(.iconOnly)
-            .frame(width: 44, height: 44)
-            ScrollView(.horizontal) {
-                HStack(spacing: 6) {
-                    ForEach(tabs) { tab in
-                        HStack(spacing: 0) {
-                            Button(tab.title) {
-                                if flush() { selectTab(tab.id) }
-                            }
-                            .lineLimit(1)
-                            .padding(.leading, 14)
-                            .frame(minHeight: 44)
-                            .accessibilityAddTraits(tab.id == book.id ? .isSelected : [])
-                            Button("Закрыть вкладку «\(tab.title)»", systemImage: "xmark") {
-                                if flush() { closeTab(tab.id) }
-                            }
-                            .labelStyle(.iconOnly)
-                            .imageScale(.small)
-                            .frame(width: 44, height: 44)
-                        }
-                        .background(tab.id == book.id ? PolyaColors.accent.opacity(0.18) : PolyaColors.panel, in: Capsule())
+    private func showsHeaderTabs(at width: CGFloat) -> Bool {
+        !focusMode && !writingMode && !tabs.isEmpty && width >= 720
+    }
+
+    private func headerLeadingWidth(at width: CGFloat) -> CGFloat {
+        guard !focusMode else { return 0 }
+        let icons: CGFloat = book.board ? 1 : 2
+        return icons * Self.headerButtonSize + (showsHeaderTabs(at: width) ? Self.headerTabsWidth : 0)
+    }
+
+    private func editorHeader(width: CGFloat) -> some View {
+        HStack(spacing: 0) {
+            if !focusMode {
+                HStack(spacing: 0) {
+                    Button("Открыть библиотеку", systemImage: "chevron.left") {
+                        if flush() { showLibrary() }
                     }
+                    .labelStyle(.iconOnly)
+                    .frame(width: Self.headerButtonSize, height: Self.headerButtonSize)
+                    .contentShape(.rect)
+                    if !book.board {
+                        pageSidebarToggle
+                    }
+                    if showsHeaderTabs(at: width) {
+                        Menu {
+                            notebookTabs
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text(book.title).lineLimit(1)
+                                Image(systemName: "chevron.down")
+                                    .font(.caption2.weight(.semibold))
+                            }
+                            .font(.subheadline.weight(.medium))
+                            .padding(.horizontal, 6)
+                            .frame(width: Self.headerTabsWidth, height: Self.headerButtonSize)
+                            .contentShape(.rect)
+                        }
+                        .accessibilityLabel("Вкладки")
+                        .accessibilityValue(book.title)
+                    }
+                }
+                .modifier(GlassPanel())
+            }
+            Spacer(minLength: 0)
+            HStack(spacing: 0) {
+                if focusMode {
+                    Button("Выйти из полноэкранного режима", systemImage: "arrow.down.right.and.arrow.up.left") {
+                        focusMode = false
+                    }
+                    .labelStyle(.iconOnly)
+                    .frame(width: Self.headerButtonSize, height: Self.headerButtonSize)
+                    .contentShape(.rect)
+                    .keyboardShortcut(.cancelAction)
+                } else {
+                    Button("Аудиозаписи", systemImage: audio.recording ? "waveform.circle.fill" : "waveform") {
+                        showAudio = true
+                    }
+                    .labelStyle(.iconOnly)
+                    .frame(width: Self.headerButtonSize, height: Self.headerButtonSize)
+                    .contentShape(.rect)
+                }
+                Menu {
+                    if focusMode {
+                        toggleWritingToolbar
+                    } else {
+                        notebookActions(includeTabs: !writingMode && !showsHeaderTabs(at: width))
+                    }
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.body.weight(.semibold))
+                        .frame(width: Self.headerButtonSize, height: Self.headerButtonSize)
+                        .contentShape(.rect)
+                }
+                .accessibilityLabel("Действия")
+            }
+            .modifier(GlassPanel())
+        }
+        .buttonStyle(.plain)
+        .padding(.horizontal, Self.toolbarInset)
+        .frame(height: Self.headerHeight)
+    }
+
+    @ViewBuilder
+    private var notebookTabs: some View {
+        ForEach(tabs) { tab in
+            Button(tab.title, systemImage: tab.id == book.id ? "checkmark" : "book.closed") {
+                if flush() { selectTab(tab.id) }
+            }
+            .accessibilityAddTraits(tab.id == book.id ? .isSelected : [])
+        }
+        Divider()
+        Menu("Закрыть вкладку", systemImage: "xmark") {
+            ForEach(tabs) { tab in
+                Button(tab.title) {
+                    if flush() { closeTab(tab.id) }
                 }
             }
         }
-        .padding(.horizontal, 8)
-        .buttonStyle(.plain)
     }
 
-    private var header: some View {
-        HStack(spacing: 3) {
-            ScrollView(.horizontal) {
-                HStack(spacing: 3) {
+    @ViewBuilder
+    private func notebookActions(includeTabs: Bool) -> some View {
+        if includeTabs && !tabs.isEmpty {
+            Menu("Вкладки", systemImage: "rectangle.on.rectangle") { notebookTabs }
+        }
+        if supportsMultipleWindows {
+            Button("Новое окно библиотеки", systemImage: "macwindow.badge.plus") {
+                guard flush() else { return }
+                openWindow(id: NotesWindow.library)
+            }
+        }
+        AppearanceMenu()
+        toggleWritingToolbar
+        Button(writingMode ? "Показать вкладки" : "Скрыть вкладки", systemImage: "rectangle.on.rectangle") {
+            writingMode.toggle()
+        }
+        Button("На весь экран", systemImage: "arrow.up.left.and.arrow.down.right") { focusMode = true }
+        Button("Переименовать", systemImage: "square.and.pencil") { name = book.title; renaming = true }
+        Menu("Разметка бумаги", systemImage: "square.grid.3x3") {
+            ForEach(PaperStyle.allCases, id: \.self) { kind in
+                Button(kind.rawValue, systemImage: style == kind ? "checkmark" : "square") {
+                    library.setPaper(kind, for: book.id)
+                }
+            }
+        }
+        Button("Текст на листе", systemImage: "textformat") {
+            guard let page = activePage else { return }
+            textDraft = book.pageText?[page] ?? ""
+            textPage = page
+        }.disabled(book.board)
+        Button(recognizing ? "Распознавание…" : "Распознать текст листа", systemImage: "text.viewfinder") { recognizePage() }
+            .disabled(recognizing || book.board)
+        Button("Экспорт…", systemImage: "square.and.arrow.up") {
+            guard flush() else { return }
+            exportSheet = true
+        }
+        Button("Отправить в Notion", systemImage: "arrow.up.right.square") { sendToNotion() }
+            .disabled(exporting || !unsaved.isEmpty)
+        if exporting { Text("Отправка…") }
+        if let notionURL { Link("Открыть в Notion", destination: notionURL) }
+        Button("Настройки Notion", systemImage: "gearshape") { settings = true }
+    }
+
+    private func writingToolbar(for edge: ToolbarEdge, length: CGFloat, in size: CGSize) -> some View {
+        let vertical = edge.isVertical
+        let layout = vertical ? AnyLayout(VStackLayout(spacing: 2)) : AnyLayout(HStackLayout(spacing: 2))
+        let buttonSize = Self.toolbarButtonSize
+        return layout {
+            toolbarHandle(vertical: vertical, in: size)
+            ScrollView(vertical ? .vertical : .horizontal) {
+                layout {
                     ForEach(pinned, id: \.self) { item in
                         Button {
                             let alreadySelected = tool == item
@@ -1726,7 +1912,7 @@ private struct NotebookView: View {
                                 paletteTool = item
                             }
                         } label: {
-                            toolbarToolGlyph(item)
+                            toolbarToolGlyph(item, size: buttonSize)
                                 .animation(editorMotion, value: isSelected(item))
                         }
                         .buttonStyle(.plain)
@@ -1737,51 +1923,48 @@ private struct NotebookView: View {
                         .popover(isPresented: Binding(
                             get: { paletteTool == item },
                             set: { if !$0 && paletteTool == item { paletteTool = nil } }
-                        ), arrowEdge: .top) {
+                        ), arrowEdge: edge.popoverEdge) {
                             if item == .eraser { eraserOptions } else { palette(for: item) }
                         }
                     }
+                    figureTool(size: buttonSize)
+                    Button {
+                        paletteTool = nil
+                        paletteOpen.toggle()
+                    } label: {
+                        Circle()
+                            .fill(neutralInk ? displayedNeutralInk : ink)
+                            .frame(width: 18, height: 18)
+                            .padding(3)
+                            .overlay(Circle().strokeBorder(.secondary, lineWidth: 1))
+                            .frame(width: buttonSize, height: buttonSize)
+                    }
+                    .accessibilityLabel("Палитра")
+                    .popover(isPresented: $paletteOpen, arrowEdge: edge.popoverEdge) { palette(for: lastInkTool) }
+                    Button("Настроить инструменты", systemImage: "plus.circle") { toolsOpen = true }
+                        .labelStyle(.iconOnly)
+                        .frame(width: buttonSize, height: buttonSize)
+                        .popover(isPresented: $toolsOpen, arrowEdge: edge.popoverEdge) { tools }
+                    Button("Отменить", systemImage: "arrow.uturn.backward") {
+                        if let activePage { canvases.object(forKey: activePage as NSUUID)?.undoManager?.undo() }
+                    }
+                    .labelStyle(.iconOnly)
+                    .frame(width: buttonSize, height: buttonSize)
+                    Button("Повторить", systemImage: "arrow.uturn.forward") {
+                        if let activePage { canvases.object(forKey: activePage as NSUUID)?.undoManager?.redo() }
+                    }
+                    .labelStyle(.iconOnly)
+                    .frame(width: buttonSize, height: buttonSize)
                 }
-                .padding(.leading, 6)
             }
             .scrollIndicators(.hidden)
-            .frame(maxWidth: CGFloat(max(pinned.count, 1)) * 47 + 6)
-            figureTool
-            Divider().frame(height: 22)
-            Button {
-                paletteTool = nil
-                paletteOpen.toggle()
-            } label: {
-                Circle()
-                    .fill(neutralInk ? displayedNeutralInk : ink)
-                    .frame(width: 20, height: 20)
-                    .padding(3)
-                    .overlay(Circle().strokeBorder(.secondary, lineWidth: 1))
-                    .frame(width: 44, height: 44)
-            }
-            .accessibilityLabel("Палитра")
-            .popover(isPresented: $paletteOpen, arrowEdge: .top) { palette(for: lastInkTool) }
-            Button("Настроить инструменты", systemImage: "plus.circle") { toolsOpen = true }
-                .labelStyle(.iconOnly)
-                .frame(width: 44, height: 44)
-                .popover(isPresented: $toolsOpen, arrowEdge: .top) { tools }
-            Divider().frame(height: 22)
-            Button("Отменить", systemImage: "arrow.uturn.backward") {
-                if let activePage { canvases.object(forKey: activePage as NSUUID)?.undoManager?.undo() }
-            }.labelStyle(.iconOnly).frame(width: 44, height: 44)
-            Button("Повторить", systemImage: "arrow.uturn.forward") {
-                if let activePage { canvases.object(forKey: activePage as NSUUID)?.undoManager?.redo() }
-            }.labelStyle(.iconOnly).frame(width: 44, height: 44)
-
+            .scrollBounceBehavior(.basedOnSize)
+            .frame(width: vertical ? buttonSize : length, height: vertical ? length : buttonSize)
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 5)
-        .background(PolyaColors.panel, in: .rect(cornerRadius: 20))
-        .overlay { RoundedRectangle(cornerRadius: 20).strokeBorder(PolyaColors.border).allowsHitTesting(false) }
-        .shadow(color: .black.opacity(dark ? 0.22 : 0.08), radius: 12, y: 5)
-        .padding(.horizontal, 10)
-        .padding(.vertical, 9)
-        .frame(maxWidth: .infinity)
+        .padding(3)
+        .background(PolyaColors.panel, in: .rect(cornerRadius: 16))
+        .overlay { RoundedRectangle(cornerRadius: 16).strokeBorder(PolyaColors.border).allowsHitTesting(false) }
+        .shadow(color: .black.opacity(dark ? 0.22 : 0.08), radius: 10, y: 4)
     }
 
     private var eraserOptions: some View {
@@ -1964,10 +2147,10 @@ private struct NotebookView: View {
             .accessibilityLabel(item.title)
             .accessibilityAddTraits(isSelected(item) ? .isSelected : [])
         }
-        figureTool
+        figureTool()
     }
 
-    private var figureTool: some View {
+    private func figureTool(size: CGFloat = 44) -> some View {
         Menu {
             ForEach(DrawingFigure.allCases, id: \.self) { item in
                 Button {
@@ -1979,17 +2162,17 @@ private struct NotebookView: View {
                 }
             }
         } label: {
-            toolbarToolGlyph(.figure)
+            toolbarToolGlyph(.figure, size: size)
         }
         .accessibilityLabel("Фигуры")
         .accessibilityValue(tool == .figure ? figure.title : "")
         .accessibilityHint("Выберите фигуру, затем протяните карандаш по листу")
     }
 
-    private func toolbarToolGlyph(_ item: WritingTool) -> some View {
+    private func toolbarToolGlyph(_ item: WritingTool, size: CGFloat = 44) -> some View {
         Image(systemName: item == .figure && isSelected(item) ? figure.icon : item.icon)
-            .font(.system(size: 20, weight: isSelected(item) ? .semibold : .medium))
-            .frame(width: 44, height: 44)
+            .font(.system(size: size == 44 ? 20 : 18, weight: isSelected(item) ? .semibold : .medium))
+            .frame(width: size, height: size)
             .background(isSelected(item) ? PolyaColors.accent.opacity(0.15) : .clear,
                         in: .rect(cornerRadius: 12))
             .foregroundStyle(isSelected(item) ? PolyaColors.accent : Color.primary)
@@ -2105,9 +2288,19 @@ private struct NotebookView: View {
                 .padding(7)
                 .background(showsPageSidebar ? PolyaColors.accent.opacity(0.13) : Color.clear,
                             in: .rect(cornerRadius: 8))
+                .frame(width: Self.headerButtonSize, height: Self.headerButtonSize)
+                .contentShape(.rect)
         }
         .accessibilityLabel(showsPageSidebar ? "Скрыть страницы" : "Показать страницы")
         .accessibilityAddTraits(showsPageSidebar ? .isSelected : [])
+    }
+
+    private var positionedPageNavigation: some View {
+        let trailing: CGFloat = !hidesWritingToolbar && toolbarEdge == .trailing ? Self.toolbarThickness : 0
+        return pageNavigation
+            .padding(8)
+            .padding(.trailing, trailing)
+            .padding(.bottom, 12)
     }
 
     private var pageNavigation: some View {
@@ -2404,7 +2597,7 @@ private struct NotebookView: View {
     private func flush() -> Bool {
         do {
             for (id, drawing) in unsaved {
-                try library.save(drawing.dataRepresentation(), page: id)
+                try library.save(drawing.dataRepresentation(), page: id, source: drawingSource)
                 unsaved.removeValue(forKey: id)
             }
             return true
@@ -2544,6 +2737,7 @@ private enum InkTone: String, CaseIterable {
 private struct StoredPage: View {
     let library: Library
     let id: UUID
+    let drawingSource: UUID
     var text = ""
     let tool: WritingTool
     let figure: DrawingFigure
@@ -2563,12 +2757,13 @@ private struct StoredPage: View {
     let didChange: (PKDrawing) -> Void
     let registerCanvas: (WritingCanvas) -> Void
     @State private var drawing: PKDrawing?
+    @State private var externalRevision = 0
     @State private var failure = false
 
     var body: some View {
         Group {
             if let drawing {
-                PaperEditor(drawing: drawing, text: text, tool: tool, figure: figure, eraserMode: eraserMode, dark: dark, style: style, ink: ink, neutralInk: neutralInk, width: width,
+                PaperEditor(drawing: drawing, externalRevision: externalRevision, text: text, tool: tool, figure: figure, eraserMode: eraserMode, dark: dark, style: style, ink: ink, neutralInk: neutralInk, width: width,
                             ruler: ruler, straighten: straighten, scratchErase: scratchErase, board: board,
                             backgroundPage: backgroundPage, onPencilTouch: onPencilTouch, onFingerTap: onFingerTap,
                             didChange: { newest in
@@ -2583,6 +2778,12 @@ private struct StoredPage: View {
                     .accessibilityHidden(true)
             }
         }
+        .onReceive(library.drawingUpdates) { update in
+            guard update.page == id, update.source != drawingSource,
+                  let latest = try? PKDrawing(data: update.data), latest != drawing else { return }
+            drawing = latest
+            externalRevision += 1
+        }
         .task(id: id) {
             guard drawing == nil else { return }
             let url = library.pageURL(id)
@@ -2596,7 +2797,7 @@ private struct StoredPage: View {
                 } onCancel: {
                     load.cancel()
                 }
-                if !Task.isCancelled { drawing = loaded }
+                if !Task.isCancelled && drawing == nil { drawing = loaded }
             } catch {
                 if !Task.isCancelled { failure = true }
             }

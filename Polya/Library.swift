@@ -40,6 +40,14 @@ final class Library: ObservableObject {
     @Published private(set) var folders: [NoteFolder] = []
     @Published var error: String?
 
+    struct DrawingUpdate {
+        let page: UUID
+        let source: UUID
+        let data: Data
+    }
+
+    let drawingUpdates = PassthroughSubject<DrawingUpdate, Never>()
+
     private let folder: URL
     private var index: URL { folder.appendingPathComponent("library.json") }
     private var folderIndex: URL { folder.appendingPathComponent("folders.json") }
@@ -347,9 +355,10 @@ final class Library: ObservableObject {
         }
     }
 
-    func save(_ data: Data, page: UUID) throws {
+    func save(_ data: Data, page: UUID, source: UUID? = nil) throws {
         guard canWrite else { throw CocoaError(.fileWriteNoPermission) }
         try data.write(to: pageURL(page), options: .atomic)
+        if let source { drawingUpdates.send(DrawingUpdate(page: page, source: source, data: data)) }
     }
 
     func pageURL(_ page: UUID) -> URL {
